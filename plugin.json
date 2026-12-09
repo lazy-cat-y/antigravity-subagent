@@ -1,0 +1,12 @@
+{
+  "name": "subagent-hub",
+  "displayName": "Subagent Hub",
+  "version": "0.6.1",
+  "description": "Asynchronously dispatch and monitor external agy CLI subagents with specific models in Antigravity's right-hand aux_pane on Windows 11 and macOS.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List available agy models and spawn a read-only diff-auditor subagent in this workspace",
+    "Open the Subagent Hub side panel to monitor running and completed workers",
+    "Dispatch a read-only code review subagent on a chosen model and report its exact findings"
+  ]
+}

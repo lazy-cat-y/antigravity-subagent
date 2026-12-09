@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Subagent Hub</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <div id="app" class="hub-root">
+      <header id="hub-header" class="hub-header">
+        <div class="header-top">
+          <div class="title-group">
+            <span class="hub-title">Subagent Hub</span>
+            <span id="poll-badge" class="poll-badge poll-idle">Idle</span>
+          </div>
+          <div class="header-actions">
+            <button id="btn-refresh" class="icon-btn" type="button" title="Refresh list">
+              Refresh
+            </button>
+            <button id="btn-clear" class="icon-btn" type="button" title="Clear completed/failed/stopped workers in active view">
+              Clear
+            </button>
+          </div>
+        </div>
+
+        <div class="counts-bar" aria-label="Worker counts">
+          <div class="count-pill count-running">
+            <span class="dot dot-running"></span>
+            <span>Run</span>
+            <strong id="count-running">0</strong>
+          </div>
+          <div class="count-pill count-completed">
+            <span class="dot dot-completed"></span>
+            <span>Done</span>
+            <strong id="count-completed">0</strong>
+          </div>
+          <div class="count-pill count-failed">
+            <span class="dot dot-failed"></span>
+            <span>Fail</span>
+            <strong id="count-failed">0</strong>
+          </div>
+          <div class="count-pill count-stopped">
+            <span class="dot dot-stopped"></span>
+            <span>Stop</span>
+            <strong id="count-stopped">0</strong>
+          </div>
+        </div>
+
+        <div class="scope-search-row">
+          <select id="chat-select" class="scope-select" aria-label="Filter by conversation or workspace">
+            <option value="">All chats</option>
+          </select>
+          <input
+            id="search-input"
+            class="search-input"
+            type="search"
+            placeholder="Search…"
+            aria-label="Search workers by name, model, chat, or prompt"
+          />
+        </div>
+
+        <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Filter subagents by status">
+          <button type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="worker-list" class="filter-chip active" data-filter="all">All</button>
+          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="running">Running</button>
+          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="completed">Completed</button>
+          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="failed">Failed</button>
+          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="stopped" id="filter-stopped" hidden>Stopped</button>
+        </div>
+      </header>
+
+      <div id="error-banner" class="error-banner" role="alert" hidden></div>
+      <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+      <main id="worker-list" class="worker-list"></main>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

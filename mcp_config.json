@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "subagent-hub": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/server.mjs", "--data-dir=${PLUGIN_DATA}"],
+      "timeoutSeconds": 120
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "subagent-hub",
+  "version": "0.6.1",
+  "private": true,
+  "description": "Cross-platform (Windows 11 + macOS) Antigravity Plugin + MCP App for dispatching and monitoring external agy subagents in the right-hand aux_pane.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "vite build",
+    "build:server": "node scripts/build-server.mjs",
+    "build": "npm run build:ui && npm run build:server",
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs",
+    "validate": "agy plugin validate . --strict"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0",
+    "vite": "^6.3.0",
+    "vite-plugin-singlefile": "^2.2.0"
+  }
+}
