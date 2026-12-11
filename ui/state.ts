@@ -1,4 +1,12 @@
-import type { ActivityEvent, ActivityState, ChatInfo, LogEntry } from '../src/types.js';
+import type {
+  ActivityEvent,
+  ActivityState,
+  ChatInfo,
+  LogEntry,
+  TurnRecord,
+  WorkerDetail,
+  WorkerStatus,
+} from '../src/types.js';
 
 export type ActivityDisplayItem =
   | {
@@ -293,6 +301,284 @@ export function computeNextChatSelection(params: {
     nextValue: currentValue,
     nextFollowActiveChat: followActiveChat,
   };
+}
+
+export interface ChatMenuOption {
+  value: string;
+  group: 'primary' | 'chats' | 'workspaces';
+  label: string;
+  fullTitle: string;
+  count: number | null;
+  isActiveChat: boolean;
+  isTemp?: boolean;
+}
+
+export function buildChatMenuOptions(params: {
+  chats: ChatInfo[];
+  cwds: string[];
+  totalWorkers: number;
+  cwdWorkerCounts?: Map<string, number>;
+  activeChatId: string | null;
+  selectedValue: string;
+}): { options: ChatMenuOption[]; resolvedValue: string } {
+  const { chats, cwds, totalWorkers, cwdWorkerCounts, activeChatId, selectedValue } = params;
+  const options: ChatMenuOption[] = [];
+
+  const activeChat = chats.find((c) => c.is_active);
+  const otherChats = chats.filter((c) => !c.is_active);
+
+  if (activeChat) {
+    const label = formatChatDisplayLabel(activeChat, 34);
+    options.push({
+      value: `chat:${activeChat.chat_id}`,
+      group: 'primary',
+      label,
+      fullTitle: `${activeChat.chat_name || label} [${activeChat.chat_id}]`,
+      count: activeChat.worker_count,
+      isActiveChat: true,
+    });
+  }
+
+  options.push({
+    value: '',
+    group: 'primary',
+    label: 'All chats',
+    fullTitle: `All chats (${totalWorkers})`,
+    count: totalWorkers,
+    isActiveChat: false,
+  });
+
+  for (const c of otherChats) {
+    const label = formatChatDisplayLabel(c, 34);
+    options.push({
+      value: `chat:${c.chat_id}`,
+      group: 'chats',
+      label,
+      fullTitle: `${c.chat_name || label} [${c.chat_id}]`,
+      count: c.worker_count,
+      isActiveChat: false,
+    });
+  }
+
+  for (const dir of cwds) {
+    const parts = dir.replace(/[\\/]+$/, '').split(/[\\/]/);
+    const base = parts[parts.length - 1] || dir;
+    const key = normalizeUiCwdKey(dir);
+    options.push({
+      value: `cwd:${dir}`,
+      group: 'workspaces',
+      label: base,
+      fullTitle: dir,
+      count: cwdWorkerCounts?.get(key) ?? null,
+      isActiveChat: false,
+    });
+  }
+
+  let resolvedValue = selectedValue;
+  let hasOption = options.some((o) => o.value === resolvedValue);
+  if (!hasOption && resolvedValue.startsWith('cwd:')) {
+    const targetKey = normalizeUiCwdKey(resolvedValue.slice(4));
+    const matched = options.find(
+      (o) => o.value.startsWith('cwd:') && normalizeUiCwdKey(o.value.slice(4)) === targetKey,
+    );
+    if (matched) {
+      resolvedValue = matched.value;
+      hasOption = true;
+    }
+  }
+
+  if (resolvedValue && !hasOption) {
+    if (resolvedValue.startsWith('chat:')) {
+      const rawId = resolvedValue.slice(5);
+      const isCur = rawId === activeChatId;
+      options.unshift({
+        value: resolvedValue,
+        group: 'primary',
+        label: `Chat ${rawId.slice(0, 8)}`,
+        fullTitle: `Chat ${rawId}`,
+        count: 0,
+        isActiveChat: isCur,
+        isTemp: true,
+      });
+    } else if (resolvedValue.startsWith('cwd:')) {
+      const rawDir = resolvedValue.slice(4);
+      const parts = rawDir.replace(/[\\/]+$/, '').split(/[\\/]/);
+      const base = parts[parts.length - 1] || rawDir;
+      options.push({
+        value: resolvedValue,
+        group: 'workspaces',
+        label: base,
+        fullTitle: rawDir,
+        count: 0,
+        isActiveChat: false,
+        isTemp: true,
+      });
+    }
+  }
+
+  return { options, resolvedValue };
+}
+
+export interface DetailTurnView {
+  totalTurns: number;
+  priorTurns: TurnRecord[];
+  latestTurn: TurnRecord | null;
+  latestTurnNum: number;
+  latestPrompt: string;
+  responseText: string;
+  detailBehindTurn: boolean;
+}
+
+/**
+ * Splits worker turn history cleanly between collapsed prior turns (Turn 1..N-1) and the latest
+ * turn. When `detail` is temporarily behind `worker.turn_count` (e.g., an external
+ * `continue_subagent` started Turn N before `get_subagent_result` returns), moves all loaded
+ * turns into `priorTurns` and hides the stale Turn N-1 response so it is never mislabeled as
+ * live streaming output for Turn N (NEW-P1-1).
+ */
+export function resolveDetailTurnView(params: {
+  workerTurnCount: number;
+  workerPromptPreview: string;
+  detail: Pick<WorkerDetail, 'turn_count' | 'turns' | 'final_response'> | null;
+}): DetailTurnView {
+  const { workerTurnCount, workerPromptPreview, detail } = params;
+  const safeWorkerTurns = Math.max(1, workerTurnCount || 1);
+
+  if (!detail) {
+    return {
+      totalTurns: safeWorkerTurns,
+      priorTurns: [],
+      latestTurn: null,
+      latestTurnNum: safeWorkerTurns,
+      latestPrompt: workerPromptPreview,
+      responseText: '',
+      detailBehindTurn: false,
+    };
+  }
+
+  const turns = Array.isArray(detail.turns) ? detail.turns : [];
+  const detailTurnCount = Math.max(turns.length, detail.turn_count || 1);
+  if (detailTurnCount < safeWorkerTurns) {
+    return {
+      totalTurns: safeWorkerTurns,
+      priorTurns: turns,
+      latestTurn: null,
+      latestTurnNum: safeWorkerTurns,
+      latestPrompt: workerPromptPreview,
+      responseText: '',
+      detailBehindTurn: true,
+    };
+  }
+
+  const totalTurns = Math.max(detailTurnCount, safeWorkerTurns);
+  const priorTurns = turns.length > 1 ? turns.slice(0, -1) : [];
+  const latestTurn = turns.length > 0 ? turns[turns.length - 1]! : null;
+  const latestTurnNum = latestTurn?.turn ?? totalTurns;
+
+  return {
+    totalTurns,
+    priorTurns,
+    latestTurn,
+    latestTurnNum,
+    latestPrompt: latestTurn?.prompt ?? workerPromptPreview,
+    responseText: detail.final_response ?? '',
+    detailBehindTurn: false,
+  };
+}
+
+export function shouldResetTurnDisclosure(
+  lastSeenTurnCount: number,
+  currentTurnCount: number,
+): boolean {
+  return lastSeenTurnCount > 0 && currentTurnCount > lastSeenTurnCount;
+}
+
+export function filterActivityForTurn(
+  events: ActivityEvent[],
+  turnNumber: number,
+  totalTurns: number,
+): ActivityEvent[] {
+  if (totalTurns <= 1) {
+    return events;
+  }
+  return events.filter((evt) => (evt.turn ?? 1) === turnNumber);
+}
+
+export function summarizeTurnPrompt(prompt: string, maxLen = 76): string {
+  const firstLine =
+    prompt
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/^[\s#>*`-]+/, '').trim())
+      .find((line) => line.length > 0) ?? '';
+  const collapsed = firstLine.replace(/\s+/g, ' ').trim();
+  if (!collapsed) {
+    return '(empty prompt)';
+  }
+  if (collapsed.length <= maxLen) {
+    return collapsed;
+  }
+  return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function computeStepsSummaryLabel(params: {
+  status: WorkerStatus;
+  logicalStepCount: number;
+  currentAction: string;
+  elapsedLabel: string;
+}): { primary: string; secondary: string } {
+  const { status, logicalStepCount, currentAction, elapsedLabel } = params;
+  const stepText =
+    logicalStepCount === 1 ? '1 step' : `${logicalStepCount} steps`;
+
+  if (status === 'running') {
+    return {
+      primary: logicalStepCount > 0 ? stepText : 'Running',
+      secondary: currentAction || 'Working…',
+    };
+  }
+  if (status === 'failed') {
+    return {
+      primary: logicalStepCount > 0 ? `Failed · ${stepText}` : 'Failed',
+      secondary: currentAction || elapsedLabel,
+    };
+  }
+  if (status === 'stopped') {
+    return {
+      primary: logicalStepCount > 0 ? `Stopped · ${stepText}` : 'Stopped',
+      secondary: elapsedLabel,
+    };
+  }
+  return {
+    primary: logicalStepCount > 0 ? stepText : 'Completed',
+    secondary: elapsedLabel,
+  };
+}
+
+/**
+ * Determines whether the latest turn's Steps disclosure should be open:
+ * - While running: starts collapsed as a live shimmering 1-line strip; user can expand/collapse freely.
+ * - On `running -> completed`: auto-collapses so the Markdown response takes center stage.
+ * - On `failed` (initial or transition): auto-opens so errors are immediately visible.
+ * - Otherwise preserves `currentlyOpen` across background polls.
+ */
+export function computeStepsAutoOpen(params: {
+  status: WorkerStatus;
+  prevStatus: WorkerStatus | null;
+  currentlyOpen: boolean;
+  initialized: boolean;
+}): boolean {
+  const { status, prevStatus, currentlyOpen, initialized } = params;
+  if (!initialized) {
+    return status === 'failed';
+  }
+  if (prevStatus === 'running' && status === 'completed') {
+    return false;
+  }
+  if (prevStatus !== 'failed' && status === 'failed') {
+    return true;
+  }
+  return currentlyOpen;
 }
 
 export function didCursorReset(

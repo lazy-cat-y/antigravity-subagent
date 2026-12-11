@@ -8,71 +8,227 @@
   </head>
   <body>
     <div id="app" class="hub-root">
-      <header id="hub-header" class="hub-header">
-        <div class="header-top">
-          <div class="title-group">
-            <span class="hub-title">Subagent Hub</span>
-            <span id="poll-badge" class="poll-badge poll-idle">Idle</span>
-          </div>
-          <div class="header-actions">
-            <button id="btn-refresh" class="icon-btn" type="button" title="Refresh list">
-              Refresh
-            </button>
-            <button id="btn-clear" class="icon-btn" type="button" title="Clear completed/failed/stopped workers in active view">
-              Clear
-            </button>
-          </div>
-        </div>
-
-        <div class="counts-bar" aria-label="Worker counts">
-          <div class="count-pill count-running">
-            <span class="dot dot-running"></span>
-            <span>Run</span>
-            <strong id="count-running">0</strong>
-          </div>
-          <div class="count-pill count-completed">
-            <span class="dot dot-completed"></span>
-            <span>Done</span>
-            <strong id="count-completed">0</strong>
-          </div>
-          <div class="count-pill count-failed">
-            <span class="dot dot-failed"></span>
-            <span>Fail</span>
-            <strong id="count-failed">0</strong>
-          </div>
-          <div class="count-pill count-stopped">
-            <span class="dot dot-stopped"></span>
-            <span>Stop</span>
-            <strong id="count-stopped">0</strong>
-          </div>
-        </div>
-
-        <div class="scope-search-row">
-          <select id="chat-select" class="scope-select" aria-label="Filter by conversation or workspace">
-            <option value="">All chats</option>
-          </select>
-          <input
-            id="search-input"
-            class="search-input"
-            type="search"
-            placeholder="Search…"
-            aria-label="Search workers by name, model, chat, or prompt"
-          />
-        </div>
-
-        <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Filter subagents by status">
-          <button type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="worker-list" class="filter-chip active" data-filter="all">All</button>
-          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="running">Running</button>
-          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="completed">Completed</button>
-          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="failed">Failed</button>
-          <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="stopped" id="filter-stopped" hidden>Stopped</button>
-        </div>
-      </header>
-
-      <div id="error-banner" class="error-banner" role="alert" hidden></div>
       <div id="sr-status" class="sr-only" aria-live="polite" aria-atomic="true"></div>
 
-      <main id="worker-list" class="worker-list"></main>
+      <!-- View 1: Master List View -->
+      <section id="list-view" class="list-view" aria-label="Subagents list">
+        <header id="hub-header" class="hub-header">
+          <div class="header-top">
+            <div class="title-group">
+              <span class="hub-title">Subagent Hub</span>
+              <span id="poll-badge" class="poll-badge poll-idle">Idle</span>
+            </div>
+            <div class="header-actions">
+              <button id="btn-refresh" class="icon-btn" type="button" title="Refresh list">
+                Refresh
+              </button>
+              <button id="btn-clear" class="icon-btn" type="button" title="Clear completed/failed/stopped workers in active view">
+                Clear
+              </button>
+            </div>
+          </div>
+
+          <div class="counts-bar" aria-label="Worker counts">
+            <div class="count-pill count-running">
+              <span class="dot dot-running"></span>
+              <span>Run</span>
+              <strong id="count-running">0</strong>
+            </div>
+            <div class="count-pill count-completed">
+              <span class="dot dot-completed"></span>
+              <span>Done</span>
+              <strong id="count-completed">0</strong>
+            </div>
+            <div class="count-pill count-failed">
+              <span class="dot dot-failed"></span>
+              <span>Fail</span>
+              <strong id="count-failed">0</strong>
+            </div>
+            <div class="count-pill count-stopped">
+              <span class="dot dot-stopped"></span>
+              <span>Stop</span>
+              <strong id="count-stopped">0</strong>
+            </div>
+          </div>
+
+          <div class="scope-search-row">
+            <div id="chat-dropdown" class="chat-dropdown">
+              <button
+                id="chat-select-trigger"
+                class="chat-select-trigger"
+                type="button"
+                role="combobox"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="chat-select-menu"
+                aria-label="Filter by conversation or workspace: All chats"
+              >
+                <span id="chat-select-dot" class="chat-trigger-dot" hidden></span>
+                <span id="chat-select-label" class="chat-trigger-label">All chats</span>
+                <span id="chat-select-count" class="chat-trigger-count" hidden>0</span>
+                <span class="chat-trigger-caret" aria-hidden="true">▾</span>
+              </button>
+              <div
+                id="chat-select-menu"
+                class="chat-select-menu"
+                role="listbox"
+                aria-label="Conversations and workspaces"
+                hidden
+              ></div>
+            </div>
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="Search…"
+              aria-label="Search workers by name, model, chat, or prompt"
+            />
+          </div>
+
+          <div id="filter-bar" class="filter-bar" role="tablist" aria-label="Filter subagents by status">
+            <button type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="worker-list" class="filter-chip active" data-filter="all">All</button>
+            <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="running">Running</button>
+            <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="completed">Completed</button>
+            <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="failed">Failed</button>
+            <button type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="worker-list" class="filter-chip" data-filter="stopped" id="filter-stopped" hidden>Stopped</button>
+          </div>
+        </header>
+
+        <div id="error-banner" class="error-banner" role="alert" hidden></div>
+        <main id="worker-list" class="worker-list"></main>
+      </section>
+
+      <!-- View 2: Full-Height Master-Detail Subagent View -->
+      <section id="detail-view" class="detail-view" aria-label="Subagent details" hidden>
+        <header class="detail-header">
+          <div class="detail-header-row">
+            <button id="btn-back" class="icon-btn back-btn" type="button" aria-label="Back to subagent list">
+              ← Back
+            </button>
+            <div class="detail-identity">
+              <span id="detail-dot" class="dot"></span>
+              <span id="detail-name" class="detail-name"></span>
+            </div>
+            <span id="detail-timer" class="elapsed-timer">00:00</span>
+            <div class="detail-header-actions">
+              <button id="detail-refresh-btn" class="icon-btn square-btn" type="button" title="Refresh details" aria-label="Refresh details">
+                ↻
+              </button>
+              <button
+                id="detail-info-btn"
+                class="icon-btn square-btn"
+                type="button"
+                title="Execution info"
+                aria-label="Toggle execution info"
+                aria-expanded="false"
+                aria-controls="detail-info-drawer"
+              >
+                ⓘ
+              </button>
+              <button id="detail-open-report-btn" class="icon-btn primary-btn" type="button" title="Open Markdown report" hidden>
+                .md
+              </button>
+              <button id="detail-stop-btn" class="icon-btn stop-btn" type="button" hidden>
+                Stop
+              </button>
+              <button id="detail-delete-btn" class="icon-btn delete-btn" type="button" title="Remove worker and report" aria-label="Remove worker and report" hidden>
+                ×
+              </button>
+            </div>
+          </div>
+
+          <div id="detail-badges" class="badges-row"></div>
+
+          <div id="detail-info-drawer" class="detail-info-drawer" hidden>
+            <div id="detail-meta-grid" class="meta-grid"></div>
+          </div>
+        </header>
+
+        <div id="detail-thread" class="detail-thread">
+          <div id="detail-alerts" class="alerts-box" hidden></div>
+          <div id="detail-report-hint" class="detail-hint detail-hint-box" hidden></div>
+
+          <!-- Gmail-style collapsed prior turns (Turn 1..N-1) -->
+          <div id="detail-history-turns" class="history-turns" hidden></div>
+
+          <!-- Latest / Active Turn -->
+          <div id="detail-latest-turn" class="latest-turn">
+            <div id="detail-turn-divider" class="turn-divider" hidden>
+              <span id="detail-turn-label">Turn #2 · Latest</span>
+            </div>
+
+            <!-- 1. Pure Task Prompt (collapsed 1-line summary by default) -->
+            <details id="detail-prompt-strip" class="prompt-strip" hidden>
+              <summary class="prompt-strip-summary">
+                <span class="prompt-pill">Prompt</span>
+                <span id="detail-prompt-preview" class="prompt-strip-preview"></span>
+                <span class="strip-caret" aria-hidden="true">▸</span>
+              </summary>
+              <div id="detail-prompt-body" class="prompt-strip-body md-body"></div>
+            </details>
+
+            <!-- 2. Antigravity-style live shimmering collapsible Steps bar (Activity / Raw) -->
+            <details id="detail-steps-strip" class="steps-strip">
+              <summary class="steps-strip-summary">
+                <span id="detail-steps-icon" class="steps-icon" aria-hidden="true">●</span>
+                <span id="detail-steps-primary" class="steps-primary">Running</span>
+                <span class="steps-sep" aria-hidden="true">·</span>
+                <span id="detail-steps-secondary" class="steps-secondary">Starting…</span>
+                <span class="strip-caret" aria-hidden="true">▸</span>
+              </summary>
+              <div class="steps-strip-body">
+                <div class="steps-toolbar">
+                  <div class="segmented" role="group" aria-label="Steps view mode">
+                    <button id="detail-tab-activity" type="button" class="mini-btn active" aria-pressed="true">Activity</button>
+                    <button id="detail-tab-raw" type="button" class="mini-btn" aria-pressed="false">Raw</button>
+                  </div>
+                  <button id="detail-copy-logs" type="button" class="mini-btn">Copy</button>
+                </div>
+                <div id="detail-activity-box" class="activity-box"></div>
+                <div id="detail-raw-box" class="log-box" hidden></div>
+                <button id="detail-logs-jump" type="button" class="jump-btn" hidden>↓ Latest</button>
+              </div>
+            </details>
+
+            <!-- 3. Full-width Response prose (flows naturally inside single #detail-thread scroll area) -->
+            <div id="detail-response-section" class="response-section">
+              <div class="response-toolbar">
+                <div class="response-title-wrap">
+                  <span class="section-title">Response</span>
+                  <span id="detail-streaming-pill" class="streaming-pill" hidden>Streaming</span>
+                </div>
+                <div class="section-controls">
+                  <div class="segmented" role="group" aria-label="Response view mode">
+                    <button id="detail-resp-preview" type="button" class="mini-btn active" aria-pressed="true">Preview</button>
+                    <button id="detail-resp-raw" type="button" class="mini-btn" aria-pressed="false">Raw</button>
+                  </div>
+                  <button id="detail-copy-resp" type="button" class="mini-btn">Copy</button>
+                </div>
+              </div>
+              <div id="detail-response-box" class="response-prose md-body"></div>
+            </div>
+          </div>
+
+          <button id="detail-thread-jump" type="button" class="jump-btn thread-jump-btn" hidden>↓ Latest</button>
+        </div>
+
+        <!-- Sticky Bottom 1-Line Auto-Growing Follow-up Composer -->
+        <footer id="detail-followup-bar" class="followup-bar" hidden>
+          <div id="detail-followup-status" class="followup-bar-error" hidden></div>
+          <div class="followup-bar-row">
+            <textarea
+              id="detail-followup-input"
+              class="followup-bar-input"
+              rows="1"
+              placeholder="Follow up… (⌘/Ctrl+Enter)"
+              aria-label="Follow-up prompt for this subagent conversation"
+            ></textarea>
+            <button id="detail-followup-send" class="mini-btn primary-btn followup-send-btn" type="button">
+              Send
+            </button>
+          </div>
+        </footer>
+      </section>
     </div>
 
     <script type="module" src="./main.ts"></script>

@@ -39,6 +39,39 @@ export class BoundedLogBuffer {
     return entry;
   }
 
+  /**
+   * Restores persisted log entries while preserving valid monotonic sequence numbers
+   * so cross-window reconciliation and incremental UI cursors stay aligned.
+   */
+  public seedHistorical(entries: LogEntry[]): void {
+    const trimmed = entries.slice(-this.capacity);
+    for (const raw of trimmed) {
+      if (!raw || typeof raw.text !== 'string') {
+        continue;
+      }
+      const redacted = redactSecrets(raw.text);
+      const normalized =
+        redacted.length > MAX_SINGLE_LOG_LINE_CHARS
+          ? `${redacted.slice(0, MAX_SINGLE_LOG_LINE_CHARS - 1)}…`
+          : redacted;
+      const validSeq =
+        typeof raw.seq === 'number' && Number.isInteger(raw.seq) && raw.seq >= this.nextSeq;
+      const seq = validSeq ? raw.seq : this.nextSeq;
+      this.nextSeq = seq + 1;
+
+      if (this.entries.length >= this.capacity) {
+        this.entries.shift();
+        this.dropped += 1;
+      }
+      this.entries.push({
+        seq,
+        ts: typeof raw.ts === 'string' && raw.ts ? raw.ts : new Date().toISOString(),
+        stream: raw.stream ?? 'system',
+        text: normalized,
+      });
+    }
+  }
+
   public get size(): number {
     return this.entries.length;
   }
@@ -67,10 +100,18 @@ export class BoundedLogBuffer {
       return { entries: this.entries.slice(), gap: 0 };
     }
     const firstSeq = this.entries[0]!.seq;
+    const lastSeq = this.entries[this.entries.length - 1]!.seq;
     const gap = afterSeq < firstSeq - 1 ? firstSeq - 1 - afterSeq : 0;
-    const startIdx = Math.max(0, afterSeq - firstSeq + 1);
+    const isContiguous = lastSeq - firstSeq === this.entries.length - 1;
+    if (isContiguous) {
+      const startIdx = Math.max(0, afterSeq - firstSeq + 1);
+      return {
+        entries: startIdx >= this.entries.length ? [] : this.entries.slice(startIdx),
+        gap,
+      };
+    }
     return {
-      entries: startIdx >= this.entries.length ? [] : this.entries.slice(startIdx),
+      entries: this.entries.filter((e) => e.seq > afterSeq),
       gap,
     };
   }

@@ -16,8 +16,13 @@ import type {
 } from '../src/types.js';
 import { escapeHtml, renderSafeMarkdown } from './markdown.js';
 import {
+  buildChatMenuOptions,
+  type ChatMenuOption,
   computeNextChatSelection,
+  computeStepsAutoOpen,
+  computeStepsSummaryLabel,
   didCursorReset,
+  filterActivityForTurn,
   formatChatDisplayLabel,
   groupActivityEvents,
   isFileUriAllowedForWorker,
@@ -25,7 +30,10 @@ import {
   mergeIncrementalRawLogs,
   normalizeUiCwdKey,
   parseChatSelection,
+  resolveDetailTurnView,
   shouldRefreshRawOnTabSwitch,
+  shouldResetTurnDisclosure,
+  summarizeTurnPrompt,
   toFileUri,
 } from './state.js';
 
@@ -58,27 +66,35 @@ interface WorkerUiCache {
   requestSeq: number;
   responseMode: ResponseViewMode;
   logMode: LogViewMode;
-  logsAutoOpened: boolean;
-  responsePinnedBottom: boolean;
+  infoOpen: boolean;
+  promptOpen: boolean;
+  stepsOpen: boolean;
+  stepsInitialized: boolean;
+  lastStepsStatus: WorkerStatus | null;
+  lastSeenTurnCount: number;
+  openHistoryTurns: Set<number>;
+  openActivityGroups: Set<string>;
+  threadPinnedBottom: boolean;
   logsPinnedBottom: boolean;
   loading: boolean;
   sendingFollowup: boolean;
+  followupDraft: string;
   followupError: string | null;
   detailError: string | null;
   reportHint: string | null;
   lastResponseSig: string;
-  lastTurnsSig: string;
+  lastPromptSig: string;
+  lastHistorySig: string;
   lastMetaSig: string;
   lastAlertsSig: string;
   lastActivitySig: string;
-  openActivityGroups: Set<string>;
   renderedRawLogCount: number;
 }
 
-interface CardDom {
+interface ListCardDom {
   root: HTMLElement;
   summary: HTMLElement;
-  expandBtn: HTMLButtonElement;
+  openBtn: HTMLButtonElement;
   dot: HTMLElement;
   name: HTMLElement;
   timer: HTMLElement;
@@ -87,33 +103,6 @@ interface CardDom {
   badges: HTMLElement;
   actionStrip: HTMLElement;
   actionText: HTMLElement;
-  detailPanel: HTMLElement;
-  alertsBox: HTMLElement;
-  responseDetails: HTMLDetailsElement;
-  openReportBtn: HTMLButtonElement;
-  reportHint: HTMLElement;
-  respPreviewBtn: HTMLButtonElement;
-  respRawBtn: HTMLButtonElement;
-  copyRespBtn: HTMLButtonElement;
-  responseBox: HTMLElement;
-  responseJumpBtn: HTMLButtonElement;
-  followupBox: HTMLElement;
-  followupInput: HTMLTextAreaElement;
-  followupSendBtn: HTMLButtonElement;
-  followupStatus: HTMLElement;
-  turnsDetails: HTMLDetailsElement;
-  turnsSummary: HTMLElement;
-  turnsBody: HTMLElement;
-  logsDetails: HTMLDetailsElement;
-  logsSummaryTitle: HTMLElement;
-  actTabBtn: HTMLButtonElement;
-  rawTabBtn: HTMLButtonElement;
-  copyLogsBtn: HTMLButtonElement;
-  activityBox: HTMLElement;
-  rawLogBox: HTMLElement;
-  logsJumpBtn: HTMLButtonElement;
-  metaDetails: HTMLDetailsElement;
-  metaGrid: HTMLElement;
 }
 
 const POLL_ACTIVE_MS = 1500;
@@ -133,11 +122,15 @@ const state = {
   availableCwds: [] as string[],
   filter: 'all' as FilterMode,
   chatSelectValue: '' as string, // "" (All chats) | "chat:<id>" | "cwd:<path>"
+  chatMenuOpen: false,
+  chatMenuOptions: [] as ChatMenuOption[],
+  chatMenuFocusIndex: -1,
   followActiveChat: true,
   initializedSelection: false,
   receivedInitialSnapshot: false,
   searchQuery: '',
-  expandedId: null as string | null,
+  selectedWorkerId: null as string | null,
+  renderedDetailWorkerId: null as string | null,
   caches: new Map<string, WorkerUiCache>(),
   stoppingIds: new Set<string>(),
   deletingIds: new Set<string>(),
@@ -150,10 +143,15 @@ const state = {
   pollIntervalMs: null as number | null,
 };
 
-const cardDomById = new Map<string, CardDom>();
+const cardDomById = new Map<string, ListCardDom>();
+let pendingPromptSync: { workerId: string; open: boolean } | null = null;
+let pendingStepsSync: { workerId: string; open: boolean } | null = null;
 
-const app = new App({ name: 'subagent-hub', version: '0.6.1' }, {});
+const app = new App({ name: 'subagent-hub', version: '0.7.1' }, {});
 
+// Global & Master List View elements
+const elSrStatus = document.getElementById('sr-status')!;
+const elListView = document.getElementById('list-view')!;
 const elCountRunning = document.getElementById('count-running')!;
 const elCountCompleted = document.getElementById('count-completed')!;
 const elCountFailed = document.getElementById('count-failed')!;
@@ -161,13 +159,61 @@ const elCountStopped = document.getElementById('count-stopped')!;
 const elPollBadge = document.getElementById('poll-badge')!;
 const elBtnRefresh = document.getElementById('btn-refresh') as HTMLButtonElement;
 const elBtnClear = document.getElementById('btn-clear') as HTMLButtonElement;
-const elChatSelect = document.getElementById('chat-select') as HTMLSelectElement;
+const elChatDropdown = document.getElementById('chat-dropdown')!;
+const elChatTrigger = document.getElementById('chat-select-trigger') as HTMLButtonElement;
+const elChatTriggerDot = document.getElementById('chat-select-dot')!;
+const elChatTriggerLabel = document.getElementById('chat-select-label')!;
+const elChatTriggerCount = document.getElementById('chat-select-count')!;
+const elChatMenu = document.getElementById('chat-select-menu')!;
 const elSearchInput = document.getElementById('search-input') as HTMLInputElement;
 const elFilterBar = document.getElementById('filter-bar')!;
 const elFilterStopped = document.getElementById('filter-stopped') as HTMLButtonElement;
 const elErrorBanner = document.getElementById('error-banner')!;
-const elSrStatus = document.getElementById('sr-status')!;
 const elWorkerList = document.getElementById('worker-list')!;
+
+// Full-Height Master-Detail View elements
+const elDetailView = document.getElementById('detail-view')!;
+const elBtnBack = document.getElementById('btn-back') as HTMLButtonElement;
+const elDetailDot = document.getElementById('detail-dot')!;
+const elDetailName = document.getElementById('detail-name')!;
+const elDetailTimer = document.getElementById('detail-timer')!;
+const elDetailRefreshBtn = document.getElementById('detail-refresh-btn') as HTMLButtonElement;
+const elDetailInfoBtn = document.getElementById('detail-info-btn') as HTMLButtonElement;
+const elDetailOpenReportBtn = document.getElementById('detail-open-report-btn') as HTMLButtonElement;
+const elDetailStopBtn = document.getElementById('detail-stop-btn') as HTMLButtonElement;
+const elDetailDeleteBtn = document.getElementById('detail-delete-btn') as HTMLButtonElement;
+const elDetailBadges = document.getElementById('detail-badges')!;
+const elDetailInfoDrawer = document.getElementById('detail-info-drawer')!;
+const elDetailMetaGrid = document.getElementById('detail-meta-grid')!;
+const elDetailThread = document.getElementById('detail-thread')!;
+const elDetailAlerts = document.getElementById('detail-alerts')!;
+const elDetailReportHint = document.getElementById('detail-report-hint')!;
+const elDetailHistoryTurns = document.getElementById('detail-history-turns')!;
+const elDetailTurnDivider = document.getElementById('detail-turn-divider')!;
+const elDetailTurnLabel = document.getElementById('detail-turn-label')!;
+const elDetailPromptStrip = document.getElementById('detail-prompt-strip') as HTMLDetailsElement;
+const elDetailPromptPreview = document.getElementById('detail-prompt-preview')!;
+const elDetailPromptBody = document.getElementById('detail-prompt-body')!;
+const elDetailStepsStrip = document.getElementById('detail-steps-strip') as HTMLDetailsElement;
+const elDetailStepsIcon = document.getElementById('detail-steps-icon')!;
+const elDetailStepsPrimary = document.getElementById('detail-steps-primary')!;
+const elDetailStepsSecondary = document.getElementById('detail-steps-secondary')!;
+const elDetailTabActivity = document.getElementById('detail-tab-activity') as HTMLButtonElement;
+const elDetailTabRaw = document.getElementById('detail-tab-raw') as HTMLButtonElement;
+const elDetailCopyLogs = document.getElementById('detail-copy-logs') as HTMLButtonElement;
+const elDetailActivityBox = document.getElementById('detail-activity-box')!;
+const elDetailRawBox = document.getElementById('detail-raw-box')!;
+const elDetailLogsJump = document.getElementById('detail-logs-jump') as HTMLButtonElement;
+const elDetailStreamingPill = document.getElementById('detail-streaming-pill')!;
+const elDetailRespPreview = document.getElementById('detail-resp-preview') as HTMLButtonElement;
+const elDetailRespRaw = document.getElementById('detail-resp-raw') as HTMLButtonElement;
+const elDetailCopyResp = document.getElementById('detail-copy-resp') as HTMLButtonElement;
+const elDetailResponseBox = document.getElementById('detail-response-box')!;
+const elDetailThreadJump = document.getElementById('detail-thread-jump') as HTMLButtonElement;
+const elDetailFollowupBar = document.getElementById('detail-followup-bar')!;
+const elDetailFollowupStatus = document.getElementById('detail-followup-status')!;
+const elDetailFollowupInput = document.getElementById('detail-followup-input') as HTMLTextAreaElement;
+const elDetailFollowupSend = document.getElementById('detail-followup-send') as HTMLButtonElement;
 
 function getOrCreateCache(workerId: string): WorkerUiCache {
   let cache = state.caches.get(workerId);
@@ -181,25 +227,43 @@ function getOrCreateCache(workerId: string): WorkerUiCache {
       requestSeq: 0,
       responseMode: 'preview',
       logMode: 'activity',
-      logsAutoOpened: false,
-      responsePinnedBottom: false,
+      infoOpen: false,
+      promptOpen: false,
+      stepsOpen: false,
+      stepsInitialized: false,
+      lastStepsStatus: null,
+      lastSeenTurnCount: 0,
+      openHistoryTurns: new Set<number>(),
+      openActivityGroups: new Set<string>(),
+      threadPinnedBottom: false,
       logsPinnedBottom: true,
       loading: false,
       sendingFollowup: false,
+      followupDraft: '',
       followupError: null,
       detailError: null,
       reportHint: null,
       lastResponseSig: '',
-      lastTurnsSig: '',
+      lastPromptSig: '',
+      lastHistorySig: '',
       lastMetaSig: '',
       lastAlertsSig: '',
       lastActivitySig: '',
-      openActivityGroups: new Set<string>(),
       renderedRawLogCount: 0,
     };
     state.caches.set(workerId, cache);
   }
   return cache;
+}
+
+function resetDetailRenderSignatures(cache: WorkerUiCache): void {
+  cache.lastResponseSig = '';
+  cache.lastPromptSig = '';
+  cache.lastHistorySig = '';
+  cache.lastMetaSig = '';
+  cache.lastAlertsSig = '';
+  cache.lastActivitySig = '';
+  cache.renderedRawLogCount = 0;
 }
 
 function formatClock(ms: number): string {
@@ -220,13 +284,17 @@ function liveElapsedMs(worker: WorkerSummary): number {
   return worker.elapsed_ms + delta;
 }
 
-function isNearBottom(el: HTMLElement, threshold = 28): boolean {
+function isNearBottom(el: HTMLElement, threshold = 32): boolean {
+  if (el.clientHeight <= 0) {
+    return false;
+  }
   return el.scrollHeight - el.scrollTop - el.clientHeight <= threshold;
 }
 
-function pathBasename(filePath: string): string {
-  const parts = filePath.replace(/[\\/]+$/, '').split(/[\\/]/);
-  return parts[parts.length - 1] || filePath;
+function autoResizeFollowupInput(): void {
+  elDetailFollowupInput.style.height = 'auto';
+  const nextHeight = Math.max(30, Math.min(110, elDetailFollowupInput.scrollHeight));
+  elDetailFollowupInput.style.height = `${nextHeight}px`;
 }
 
 async function copyText(text: string, button?: HTMLButtonElement): Promise<boolean> {
@@ -286,14 +354,14 @@ async function handleLinkClick(href: string, workerId: string): Promise<void> {
     if (!worker || !isFileUriAllowedForWorker(href, worker.cwd, cache.detail?.report_path)) {
       cache.reportHint =
         'Blocked file:// link outside the worker workspace (or pointing to a remote host) for security.';
-      patchExpandedCardIfVisible(workerId);
+      syncDetailViewIfActive(workerId);
       return;
     }
     const opened = await openFileUriInAntigravity(href);
     if (!opened) {
       await copyText(href);
       cache.reportHint = `Could not open in fileView; copied URI: ${href}`;
-      patchExpandedCardIfVisible(workerId);
+      syncDetailViewIfActive(workerId);
     }
     return;
   }
@@ -353,6 +421,42 @@ function computeScopedCounts(): PanelCounts {
   return counts;
 }
 
+function openDetailView(workerId: string): void {
+  if (state.selectedWorkerId && state.selectedWorkerId !== workerId) {
+    const prevCache = state.caches.get(state.selectedWorkerId);
+    if (prevCache) {
+      prevCache.followupDraft = elDetailFollowupInput.value;
+    }
+  }
+  setChatMenuOpen(false);
+  state.selectedWorkerId = workerId;
+  elListView.hidden = true;
+  elDetailView.hidden = false;
+  syncDetailView();
+  elDetailThread.scrollTop = 0;
+  elBtnBack.focus();
+  void fetchWorkerDetail(workerId);
+}
+
+function closeDetailView(restoreFocus = false): void {
+  const closingId = state.selectedWorkerId;
+  if (closingId) {
+    const prevCache = state.caches.get(closingId);
+    if (prevCache) {
+      prevCache.followupDraft = elDetailFollowupInput.value;
+    }
+  }
+  state.selectedWorkerId = null;
+  state.renderedDetailWorkerId = null;
+  elDetailView.hidden = true;
+  elListView.hidden = false;
+  syncListView();
+  if (restoreFocus) {
+    const target = closingId ? cardDomById.get(closingId)?.openBtn : null;
+    (target ?? elBtnRefresh).focus();
+  }
+}
+
 function ingestSnapshot(payload: SnapshotPayload | undefined): void {
   if (!payload || typeof payload !== 'object') {
     return;
@@ -371,7 +475,6 @@ function ingestSnapshot(payload: SnapshotPayload | undefined): void {
       syncHeaderControls();
     }
     if (payload.active_chat_id !== undefined && payload.active_chat_id !== state.activeChatId) {
-      // Pull a full snapshot so `available_chats` and `is_active` stay synchronized (never render duplicate Current options).
       void fetchWorkerList(true);
     }
     return;
@@ -431,8 +534,8 @@ function ingestSnapshot(payload: SnapshotPayload | undefined): void {
   state.initializedSelection = true;
 
   const activeIds = new Set(payload.workers.map((w) => w.worker_id));
-  if (state.expandedId && !activeIds.has(state.expandedId)) {
-    state.expandedId = null;
+  if (state.selectedWorkerId && !activeIds.has(state.selectedWorkerId)) {
+    closeDetailView(elDetailView.contains(document.activeElement));
   }
   for (const id of Array.from(state.caches.keys())) {
     if (!activeIds.has(id)) {
@@ -460,7 +563,7 @@ function ingestSnapshot(payload: SnapshotPayload | undefined): void {
   };
 
   syncPollingState();
-  syncHeaderAndCards();
+  syncActiveView();
 }
 
 function syncPollingState(): void {
@@ -519,7 +622,7 @@ async function fetchWorkerDetail(
   const reqSeq = ++cache.requestSeq;
   cache.loading = !cache.detail;
   cache.detailError = null;
-  patchExpandedCardIfVisible(workerId);
+  syncDetailViewIfActive(workerId);
 
   const wantRaw = cache.logMode === 'raw';
   const afterActivitySeq = forceFull ? 0 : cache.activityCursor;
@@ -537,7 +640,6 @@ async function fetchWorkerDetail(
       },
     });
 
-    // Drop stale response unconditionally if a newer detail fetch superseded this one.
     if (isStaleDetailResponse(reqSeq, cache.requestSeq)) {
       return;
     }
@@ -553,7 +655,7 @@ async function fetchWorkerDetail(
       return;
     }
 
-    // If the MCP server restarted and sequence numbers reset below our cursor, resync once cleanly (P2-2).
+    // If the MCP server restarted and sequence numbers reset below our cursor, resync once cleanly.
     const actReset = didCursorReset(afterActivitySeq, detail.activity_next_seq);
     const rawReset = wantRaw && didCursorReset(afterSeq, detail.raw_logs_next_seq);
     if (allowResetResync && (actReset || rawReset)) {
@@ -614,7 +716,7 @@ async function fetchWorkerDetail(
   } finally {
     if (!isStaleDetailResponse(reqSeq, cache.requestSeq)) {
       cache.loading = false;
-      patchExpandedCardIfVisible(workerId);
+      syncDetailViewIfActive(workerId);
     }
   }
 }
@@ -626,18 +728,18 @@ async function pollTick(forceFull = false): Promise<void> {
   state.pollInFlight = true;
   try {
     await fetchWorkerList(forceFull);
-    if (state.expandedId) {
-      const expanded = state.workers.find((w) => w.worker_id === state.expandedId);
-      if (expanded) {
-        const cache = getOrCreateCache(expanded.worker_id);
+    if (state.selectedWorkerId) {
+      const selected = state.workers.find((w) => w.worker_id === state.selectedWorkerId);
+      if (selected) {
+        const cache = getOrCreateCache(selected.worker_id);
         const needsRefresh =
           forceFull ||
-          expanded.status === 'running' ||
+          selected.status === 'running' ||
           !cache.detail ||
-          cache.detail.status !== expanded.status ||
-          cache.detail.turn_count !== expanded.turn_count;
+          cache.detail.status !== selected.status ||
+          cache.detail.turn_count !== selected.turn_count;
         if (needsRefresh) {
-          await fetchWorkerDetail(expanded.worker_id);
+          await fetchWorkerDetail(selected.worker_id);
         }
       }
     }
@@ -652,7 +754,7 @@ async function pollTick(forceFull = false): Promise<void> {
 async function handleStopWorker(workerId: string): Promise<void> {
   if (!state.connected || state.stoppingIds.has(workerId)) return;
   state.stoppingIds.add(workerId);
-  syncHeaderAndCards();
+  syncActiveView();
   try {
     const result = await app.callServerTool({
       name: 'stop_subagent',
@@ -663,7 +765,7 @@ async function handleStopWorker(workerId: string): Promise<void> {
       state.bannerError = payload?.error ?? `Failed to stop worker ${workerId}`;
     } else {
       ingestSnapshot(payload);
-      if (state.expandedId === workerId) {
+      if (state.selectedWorkerId === workerId) {
         await fetchWorkerDetail(workerId);
       }
     }
@@ -671,14 +773,14 @@ async function handleStopWorker(workerId: string): Promise<void> {
     state.bannerError = err instanceof Error ? err.message : String(err);
   } finally {
     state.stoppingIds.delete(workerId);
-    syncHeaderAndCards();
+    syncActiveView();
   }
 }
 
 async function handleDeleteWorker(workerId: string): Promise<void> {
   if (!state.connected || state.deletingIds.has(workerId)) return;
   state.deletingIds.add(workerId);
-  syncHeaderAndCards();
+  syncActiveView();
   try {
     const result = await app.callServerTool({
       name: 'remove_subagent',
@@ -688,13 +790,16 @@ async function handleDeleteWorker(workerId: string): Promise<void> {
     if (result.isError) {
       state.bannerError = payload?.error ?? `Failed to remove worker ${workerId}`;
     } else {
+      if (state.selectedWorkerId === workerId) {
+        closeDetailView(true);
+      }
       ingestSnapshot(payload);
     }
   } catch (err) {
     state.bannerError = err instanceof Error ? err.message : String(err);
   } finally {
     state.deletingIds.delete(workerId);
-    syncHeaderAndCards();
+    syncActiveView();
   }
 }
 
@@ -725,14 +830,16 @@ async function handleClearFinished(): Promise<void> {
   }
 }
 
-async function handleSendFollowup(workerId: string, card: CardDom): Promise<void> {
+async function handleSendFollowup(): Promise<void> {
+  const workerId = state.selectedWorkerId;
+  if (!workerId || !state.connected) return;
   const cache = getOrCreateCache(workerId);
-  const prompt = card.followupInput.value.trim();
-  if (!state.connected || !prompt || cache.sendingFollowup) return;
+  const prompt = elDetailFollowupInput.value.trim();
+  if (!prompt || cache.sendingFollowup) return;
 
   cache.sendingFollowup = true;
   cache.followupError = null;
-  patchExpandedCardIfVisible(workerId);
+  syncDetailViewIfActive(workerId);
 
   try {
     const result = await app.callServerTool({
@@ -746,115 +853,200 @@ async function handleSendFollowup(workerId: string, card: CardDom): Promise<void
     if (result.isError) {
       cache.followupError = payload?.error || 'Failed to send follow-up turn.';
     } else {
-      card.followupInput.value = '';
+      elDetailFollowupInput.value = '';
+      autoResizeFollowupInput();
+      cache.followupDraft = '';
       cache.followupError = null;
-      cache.logsAutoOpened = false;
+      // Fresh turn starts cleanly with collapsed live shimmering Steps bar & collapsed Prompt strip.
+      cache.promptOpen = false;
+      cache.stepsOpen = false;
+      cache.stepsInitialized = false;
+      cache.lastStepsStatus = null;
+      cache.threadPinnedBottom = true;
       ingestSnapshot(payload);
       await fetchWorkerDetail(workerId);
+      elDetailThread.scrollTop = elDetailThread.scrollHeight;
     }
   } catch (err) {
     cache.followupError = err instanceof Error ? err.message : String(err);
   } finally {
     cache.sendingFollowup = false;
-    patchExpandedCardIfVisible(workerId);
+    syncDetailViewIfActive(workerId);
   }
+}
+
+/* ============================
+   Custom Themed Chat Dropdown
+   ============================ */
+
+function syncChatMenuFocusVisuals(): void {
+  const optEls = elChatMenu.querySelectorAll<HTMLButtonElement>('.chat-option');
+  let activeId = '';
+  optEls.forEach((btn, idx) => {
+    const focused = idx === state.chatMenuFocusIndex;
+    btn.classList.toggle('focused', focused);
+    if (focused) {
+      activeId = btn.id;
+      btn.scrollIntoView({ block: 'nearest' });
+    }
+  });
+  if (activeId) {
+    elChatTrigger.setAttribute('aria-activedescendant', activeId);
+  } else {
+    elChatTrigger.removeAttribute('aria-activedescendant');
+  }
+}
+
+function setChatMenuOpen(open: boolean, returnFocusToTrigger = false): void {
+  state.chatMenuOpen = open;
+  elChatDropdown.classList.toggle('open', open);
+  elChatTrigger.setAttribute('aria-expanded', String(open));
+  elChatMenu.hidden = !open;
+  if (open) {
+    const selectedIdx = state.chatMenuOptions.findIndex((o) => o.value === state.chatSelectValue);
+    state.chatMenuFocusIndex = selectedIdx >= 0 ? selectedIdx : 0;
+    syncChatMenuFocusVisuals();
+  } else {
+    state.chatMenuFocusIndex = -1;
+    elChatTrigger.removeAttribute('aria-activedescendant');
+    if (returnFocusToTrigger) {
+      elChatTrigger.focus();
+    }
+  }
+}
+
+function selectChatOption(value: string, returnFocusToTrigger = false): void {
+  state.chatSelectValue = value;
+  state.followActiveChat =
+    state.activeChatId !== null && state.chatSelectValue === `chat:${state.activeChatId}`;
+  setChatMenuOpen(false, returnFocusToTrigger);
+  syncListView();
 }
 
 function syncChatSelectOptions(): void {
-  const prevValue = state.chatSelectValue;
-  const chats = state.availableChats;
-  const cwds = state.availableCwds;
-  const totalCount = state.workers.length;
-
-  const chatSig = chats
-    .map((c) => `${c.chat_id}:${c.chat_name ?? ''}:${c.worker_count}:${c.is_active ? 1 : 0}`)
-    .join('|');
-  const signature = `${totalCount}::${state.activeChatId ?? ''}::${chatSig}::${cwds.join('|')}`;
-  if (elChatSelect.dataset.sig !== signature) {
-    elChatSelect.dataset.sig = signature;
-    elChatSelect.innerHTML = '';
-
-    const activeChat = chats.find((c) => c.is_active);
-    const otherChats = chats.filter((c) => !c.is_active);
-
-    if (activeChat) {
-      const curOpt = document.createElement('option');
-      curOpt.value = `chat:${activeChat.chat_id}`;
-      const label = formatChatDisplayLabel(activeChat, 24);
-      curOpt.textContent = `Current · ${label} (${activeChat.worker_count})`;
-      curOpt.title = `${activeChat.chat_name || label} [${activeChat.chat_id}]`;
-      elChatSelect.appendChild(curOpt);
-    }
-
-    const allOpt = document.createElement('option');
-    allOpt.value = '';
-    allOpt.textContent = totalCount > 0 ? `All chats (${totalCount})` : 'All chats';
-    elChatSelect.appendChild(allOpt);
-
-    if (otherChats.length > 0) {
-      const grp = document.createElement('optgroup');
-      grp.label = 'Other Conversations';
-      for (const c of otherChats) {
-        const opt = document.createElement('option');
-        opt.value = `chat:${c.chat_id}`;
-        const label = formatChatDisplayLabel(c, 28);
-        opt.textContent = `${label} (${c.worker_count})`;
-        opt.title = `${c.chat_name || label} [${c.chat_id}]`;
-        grp.appendChild(opt);
-      }
-      elChatSelect.appendChild(grp);
-    }
-
-    if (cwds.length > 0) {
-      const grp = document.createElement('optgroup');
-      grp.label = 'Workspaces';
-      for (const dir of cwds) {
-        const opt = document.createElement('option');
-        opt.value = `cwd:${dir}`;
-        opt.textContent = `dir: ${pathBasename(dir)}`;
-        opt.title = dir;
-        grp.appendChild(opt);
-      }
-      elChatSelect.appendChild(grp);
+  const cwdCounts = new Map<string, number>();
+  for (const w of state.workers) {
+    const key = normalizeUiCwdKey(w.cwd);
+    if (key) {
+      cwdCounts.set(key, (cwdCounts.get(key) ?? 0) + 1);
     }
   }
 
-  // Remove any previously injected temporary option so stale entries never linger when signature is unchanged.
-  for (const staleTemp of elChatSelect.querySelectorAll('option[data-temp="1"]')) {
-    staleTemp.remove();
-  }
+  const { options, resolvedValue } = buildChatMenuOptions({
+    chats: state.availableChats,
+    cwds: state.availableCwds,
+    totalWorkers: state.workers.length,
+    cwdWorkerCounts: cwdCounts,
+    activeChatId: state.activeChatId,
+    selectedValue: state.chatSelectValue,
+  });
 
-  // Match existing options (normalizing Windows cwd casing) or add a clean temporary option before first spawn.
-  let effectiveValue = prevValue;
-  let hasOption = Array.from(elChatSelect.options).some((o) => o.value === effectiveValue);
-  if (!hasOption && prevValue.startsWith('cwd:')) {
-    const targetKey = normalizeUiCwdKey(prevValue.slice(4));
-    const matched = Array.from(elChatSelect.options).find(
-      (o) => o.value.startsWith('cwd:') && normalizeUiCwdKey(o.value.slice(4)) === targetKey,
+  state.chatSelectValue = resolvedValue;
+  state.chatMenuOptions = options;
+
+  const selectedOpt =
+    options.find((o) => o.value === resolvedValue) ??
+    options.find((o) => o.value === '') ??
+    options[0];
+  if (selectedOpt) {
+    const displayLabel =
+      selectedOpt.group === 'workspaces' ? `dir: ${selectedOpt.label}` : selectedOpt.label;
+    elChatTriggerDot.hidden = !selectedOpt.isActiveChat;
+    elChatTriggerLabel.textContent = displayLabel;
+    elChatTrigger.title = selectedOpt.fullTitle;
+    const countSuffix =
+      selectedOpt.count !== null ? ` (${selectedOpt.count})` : '';
+    elChatTrigger.setAttribute(
+      'aria-label',
+      `Filter by conversation or workspace: ${displayLabel}${countSuffix}`,
     );
-    if (matched) {
-      effectiveValue = matched.value;
-      state.chatSelectValue = effectiveValue;
-      hasOption = true;
-    }
-  }
-  if (effectiveValue && !hasOption) {
-    const tempOpt = document.createElement('option');
-    tempOpt.value = effectiveValue;
-    tempOpt.dataset.temp = '1';
-    if (effectiveValue.startsWith('chat:')) {
-      const rawId = effectiveValue.slice(5);
-      tempOpt.textContent =
-        rawId === state.activeChatId
-          ? `Current · Chat ${rawId.slice(0, 8)} (0)`
-          : `Chat ${rawId.slice(0, 8)} (0)`;
+    if (selectedOpt.count !== null) {
+      elChatTriggerCount.hidden = false;
+      elChatTriggerCount.textContent = String(selectedOpt.count);
     } else {
-      tempOpt.textContent = `dir: ${pathBasename(effectiveValue.slice(4))}`;
+      elChatTriggerCount.hidden = true;
     }
-    elChatSelect.appendChild(tempOpt);
   }
-  elChatSelect.value = effectiveValue;
+
+  const menuSig =
+    `${resolvedValue}::` +
+    options
+      .map(
+        (o) =>
+          `${o.group}|${o.value}|${o.label}|${o.fullTitle}|${o.count ?? ''}|${o.isActiveChat ? 1 : 0}`,
+      )
+      .join(';;');
+
+  if (elChatMenu.dataset.sig !== menuSig) {
+    elChatMenu.dataset.sig = menuSig;
+    const frag = document.createDocumentFragment();
+    let prevGroup: ChatMenuOption['group'] | null = null;
+
+    options.forEach((opt, idx) => {
+      if (opt.group !== prevGroup) {
+        if (prevGroup !== null) {
+          const divider = document.createElement('div');
+          divider.className = 'chat-group-divider';
+          divider.setAttribute('role', 'separator');
+          frag.appendChild(divider);
+        }
+        if (opt.group === 'chats') {
+          const hdr = document.createElement('div');
+          hdr.className = 'chat-group-label';
+          hdr.textContent = 'Other Conversations';
+          frag.appendChild(hdr);
+        } else if (opt.group === 'workspaces') {
+          const hdr = document.createElement('div');
+          hdr.className = 'chat-group-label';
+          hdr.textContent = 'Workspaces';
+          frag.appendChild(hdr);
+        }
+        prevGroup = opt.group;
+      }
+
+      const isSelected = opt.value === resolvedValue;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.tabIndex = -1;
+      btn.id = `chat-opt-${idx}`;
+      btn.className = `chat-option${isSelected ? ' selected' : ''}`;
+      btn.setAttribute('role', 'option');
+      btn.setAttribute('aria-selected', String(isSelected));
+      btn.dataset.value = opt.value;
+      btn.dataset.index = String(idx);
+      btn.title = opt.fullTitle;
+
+      const leadingHtml = opt.isActiveChat
+        ? '<span class="chat-opt-leading"><span class="chat-opt-dot"></span></span>'
+        : opt.group === 'workspaces'
+          ? '<span class="chat-opt-leading" aria-hidden="true">▸</span>'
+          : opt.value === ''
+            ? '<span class="chat-opt-leading" aria-hidden="true">◎</span>'
+            : '<span class="chat-opt-leading" aria-hidden="true">•</span>';
+
+      const badgeHtml = opt.isActiveChat ? '<span class="chat-opt-badge">Current</span>' : '';
+      const countHtml =
+        opt.count !== null ? `<span class="chat-opt-count">${opt.count}</span>` : '';
+      const checkHtml = `<span class="chat-opt-check" aria-hidden="true">${isSelected ? '✓' : ''}</span>`;
+
+      btn.innerHTML = `${leadingHtml}<span class="chat-opt-text">${escapeHtml(opt.label)}</span>${badgeHtml}${countHtml}${checkHtml}`;
+      frag.appendChild(btn);
+    });
+
+    elChatMenu.innerHTML = '';
+    elChatMenu.appendChild(frag);
+    if (state.chatMenuOpen) {
+      if (state.chatMenuFocusIndex >= options.length) {
+        state.chatMenuFocusIndex = Math.max(0, options.length - 1);
+      }
+      syncChatMenuFocusVisuals();
+    }
+  }
 }
+
+/* ============================
+   Master List View Rendering
+   ============================ */
 
 function syncHeaderControls(): void {
   const scopedCounts = computeScopedCounts();
@@ -886,16 +1078,46 @@ function syncHeaderControls(): void {
   }
 }
 
-function createCardDom(workerId: string): CardDom {
+function renderBadgesHtml(worker: WorkerSummary, includeChatBadge: boolean): string {
+  const permClass = worker.permission_mode === 'workspace-write' ? 'badge-rw' : 'badge-ro';
+  const parts: string[] = [
+    `<span class="badge badge-model" title="Model">${escapeHtml(worker.model ?? 'default')}</span>`,
+  ];
+  if (worker.effort) {
+    parts.push(`<span class="badge badge-effort">effort:${escapeHtml(worker.effort)}</span>`);
+  }
+  parts.push(`<span class="badge ${permClass}">${escapeHtml(worker.permission_mode)}</span>`);
+  if (includeChatBadge && worker.chat_id) {
+    const chatBadgeLabel = formatChatDisplayLabel(
+      { chat_id: worker.chat_id, chat_name: worker.chat_name, cwd: worker.cwd },
+      22,
+    );
+    const fullTitle = worker.chat_name
+      ? `${worker.chat_name} (${worker.chat_id})`
+      : worker.chat_id;
+    parts.push(
+      `<span class="badge badge-chat" title="${escapeHtml(fullTitle)}">${escapeHtml(chatBadgeLabel)}</span>`,
+    );
+  }
+  if (worker.turn_count > 1) {
+    parts.push(`<span class="badge badge-turn">${worker.turn_count} turns</span>`);
+  }
+  if (worker.exit_code !== null) {
+    const cls = worker.exit_code === 0 ? 'badge-exit-ok' : 'badge-exit-err';
+    parts.push(`<span class="badge ${cls}">exit ${worker.exit_code}</span>`);
+  }
+  return parts.join('');
+}
+
+function createListCardDom(workerId: string): ListCardDom {
   const root = document.createElement('article');
   root.className = 'worker-card';
   root.dataset.cardId = workerId;
-  const detailDomId = `detail-${workerId.replace(/[^A-Za-z0-9_-]/g, '')}`;
 
   root.innerHTML = `
     <div class="card-summary">
       <div class="card-row-top">
-        <button type="button" class="card-expand-btn" aria-expanded="false" aria-controls="${escapeHtml(detailDomId)}">
+        <button type="button" class="card-expand-btn" aria-label="Open subagent details">
           <span class="dot"></span>
           <span class="worker-name"></span>
         </button>
@@ -903,85 +1125,16 @@ function createCardDom(workerId: string): CardDom {
           <span class="elapsed-timer">00:00</span>
           <button type="button" class="mini-btn stop-btn" aria-label="Stop running subagent" hidden>Stop</button>
           <button type="button" class="mini-btn delete-btn" title="Remove worker and report" aria-label="Remove worker and report" hidden>×</button>
-          <span class="chevron" aria-hidden="true">▸</span>
+          <span class="chevron" aria-hidden="true">›</span>
         </div>
       </div>
       <div class="badges-row"></div>
       <div class="action-strip"><span class="action-text"></span></div>
     </div>
-
-    <div id="${escapeHtml(detailDomId)}" class="detail-panel" hidden>
-      <div class="alerts-box"></div>
-
-      <details class="collapsible-box" data-role="response-details" open>
-        <summary>
-          <span>Final Response</span>
-          <div class="section-controls">
-            <button type="button" class="mini-btn primary-btn" data-role="open-report" hidden>Open (.md)</button>
-            <div class="segmented" role="group" aria-label="Response view mode">
-              <button type="button" class="mini-btn active" aria-pressed="true" data-role="resp-preview">Preview</button>
-              <button type="button" class="mini-btn" aria-pressed="false" data-role="resp-raw">Raw</button>
-            </div>
-            <button type="button" class="mini-btn" data-role="copy-resp">Copy</button>
-          </div>
-        </summary>
-        <div class="collapsible-body">
-          <div class="detail-hint" data-role="report-hint" hidden></div>
-          <div class="response-container">
-            <div class="response-box md-body"></div>
-            <button type="button" class="jump-btn" data-role="resp-jump" hidden>↓ Latest</button>
-          </div>
-        </div>
-      </details>
-
-      <div class="followup-box" data-role="followup-box" hidden>
-        <textarea
-          class="followup-input"
-          data-role="followup-input"
-          rows="2"
-          placeholder="Send follow-up to this conversation… (⌘/Ctrl+Enter)"
-          aria-label="Follow-up prompt for this subagent conversation"
-        ></textarea>
-        <div class="followup-footer">
-          <span class="followup-status" data-role="followup-status"></span>
-          <button type="button" class="mini-btn primary-btn" data-role="followup-send">Send Follow-up</button>
-        </div>
-      </div>
-
-      <details class="collapsible-box" data-role="turns-details" hidden>
-        <summary><span data-role="turns-summary">Task Prompt</span><span aria-hidden="true">▾</span></summary>
-        <div class="collapsible-body" data-role="turns-body"></div>
-      </details>
-
-      <details class="collapsible-box" data-role="logs-details">
-        <summary>
-          <span data-role="logs-summary">Activity</span>
-          <div class="section-controls">
-            <div class="segmented" role="group" aria-label="Log view mode">
-              <button type="button" class="mini-btn active" aria-pressed="true" data-role="tab-activity">Activity</button>
-              <button type="button" class="mini-btn" aria-pressed="false" data-role="tab-raw">Raw</button>
-            </div>
-            <button type="button" class="mini-btn" data-role="copy-logs">Copy</button>
-          </div>
-        </summary>
-        <div class="collapsible-body">
-          <div class="activity-box"></div>
-          <div class="log-box" hidden></div>
-          <button type="button" class="jump-btn" data-role="logs-jump" hidden>↓ Latest</button>
-        </div>
-      </details>
-
-      <details class="collapsible-box" data-role="meta-details">
-        <summary><span>Execution Info</span><span aria-hidden="true">▾</span></summary>
-        <div class="collapsible-body">
-          <div class="meta-grid"></div>
-        </div>
-      </details>
-    </div>
   `;
 
   const summary = root.querySelector<HTMLElement>('.card-summary')!;
-  const expandBtn = root.querySelector<HTMLButtonElement>('.card-expand-btn')!;
+  const openBtn = root.querySelector<HTMLButtonElement>('.card-expand-btn')!;
   const dot = root.querySelector<HTMLElement>('.dot')!;
   const name = root.querySelector<HTMLElement>('.worker-name')!;
   const timer = root.querySelector<HTMLElement>('.elapsed-timer')!;
@@ -990,56 +1143,17 @@ function createCardDom(workerId: string): CardDom {
   const badges = root.querySelector<HTMLElement>('.badges-row')!;
   const actionStrip = root.querySelector<HTMLElement>('.action-strip')!;
   const actionText = root.querySelector<HTMLElement>('.action-text')!;
-  const detailPanel = root.querySelector<HTMLElement>('.detail-panel')!;
-  const alertsBox = root.querySelector<HTMLElement>('.alerts-box')!;
-  const responseDetails = root.querySelector<HTMLDetailsElement>('[data-role="response-details"]')!;
-  const openReportBtn = root.querySelector<HTMLButtonElement>('[data-role="open-report"]')!;
-  const reportHint = root.querySelector<HTMLElement>('[data-role="report-hint"]')!;
-  const respPreviewBtn = root.querySelector<HTMLButtonElement>('[data-role="resp-preview"]')!;
-  const respRawBtn = root.querySelector<HTMLButtonElement>('[data-role="resp-raw"]')!;
-  const copyRespBtn = root.querySelector<HTMLButtonElement>('[data-role="copy-resp"]')!;
-  const responseBox = root.querySelector<HTMLElement>('.response-box')!;
-  const responseJumpBtn = root.querySelector<HTMLButtonElement>('[data-role="resp-jump"]')!;
-  const followupBox = root.querySelector<HTMLElement>('[data-role="followup-box"]')!;
-  const followupInput = root.querySelector<HTMLTextAreaElement>('[data-role="followup-input"]')!;
-  const followupSendBtn = root.querySelector<HTMLButtonElement>('[data-role="followup-send"]')!;
-  const followupStatus = root.querySelector<HTMLElement>('[data-role="followup-status"]')!;
-  const turnsDetails = root.querySelector<HTMLDetailsElement>('[data-role="turns-details"]')!;
-  const turnsSummary = root.querySelector<HTMLElement>('[data-role="turns-summary"]')!;
-  const turnsBody = root.querySelector<HTMLElement>('[data-role="turns-body"]')!;
-  const logsDetails = root.querySelector<HTMLDetailsElement>('[data-role="logs-details"]')!;
-  const logsSummaryTitle = root.querySelector<HTMLElement>('[data-role="logs-summary"]')!;
-  const actTabBtn = root.querySelector<HTMLButtonElement>('[data-role="tab-activity"]')!;
-  const rawTabBtn = root.querySelector<HTMLButtonElement>('[data-role="tab-raw"]')!;
-  const copyLogsBtn = root.querySelector<HTMLButtonElement>('[data-role="copy-logs"]')!;
-  const activityBox = root.querySelector<HTMLElement>('.activity-box')!;
-  const rawLogBox = root.querySelector<HTMLElement>('.log-box')!;
-  const logsJumpBtn = root.querySelector<HTMLButtonElement>('[data-role="logs-jump"]')!;
-  const metaDetails = root.querySelector<HTMLDetailsElement>('[data-role="meta-details"]')!;
-  const metaGrid = root.querySelector<HTMLElement>('.meta-grid')!;
 
-  const toggleExpand = () => {
-    if (state.expandedId === workerId) {
-      state.expandedId = null;
-      syncHeaderAndCards();
-    } else {
-      state.expandedId = workerId;
-      syncHeaderAndCards();
-      void fetchWorkerDetail(workerId);
-    }
-  };
-
-  // Dedicated semantic button for keyboard accessibility + click anywhere on summary outside buttons.
-  expandBtn.addEventListener('click', (e) => {
+  openBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    toggleExpand();
+    openDetailView(workerId);
   });
 
   summary.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).closest('button, a, input, select, textarea')) {
       return;
     }
-    toggleExpand();
+    openDetailView(workerId);
   });
 
   stopBtn.addEventListener('click', (e) => {
@@ -1052,93 +1166,10 @@ function createCardDom(workerId: string): CardDom {
     void handleDeleteWorker(workerId);
   });
 
-  openReportBtn.addEventListener('click', async (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const cache = getOrCreateCache(workerId);
-    const reportPath = cache.detail?.report_path;
-    if (!reportPath) return;
-
-    const uri = cache.detail?.report_uri || toFileUri(reportPath);
-    const opened = await openFileUriInAntigravity(uri);
-    if (opened) {
-      cache.reportHint = null;
-      const prev = openReportBtn.textContent;
-      openReportBtn.textContent = 'Opened';
-      window.setTimeout(() => {
-        if (openReportBtn.textContent === 'Opened') {
-          openReportBtn.textContent = prev || 'Open (.md)';
-        }
-      }, 1400);
-    } else {
-      await copyText(reportPath);
-      cache.reportHint = `Host declined opening external fileView; report path copied: ${reportPath}`;
-    }
-    patchExpandedCardIfVisible(workerId);
-  });
-
-  respPreviewBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    responseDetails.open = true;
-    const cache = getOrCreateCache(workerId);
-    if (cache.responseMode !== 'preview') {
-      cache.responseMode = 'preview';
-      cache.lastResponseSig = '';
-      patchExpandedCardIfVisible(workerId);
-    }
-  });
-
-  respRawBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    responseDetails.open = true;
-    const cache = getOrCreateCache(workerId);
-    if (cache.responseMode !== 'raw') {
-      cache.responseMode = 'raw';
-      cache.lastResponseSig = '';
-      patchExpandedCardIfVisible(workerId);
-    }
-  });
-
-  copyRespBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const cache = getOrCreateCache(workerId);
-    void copyText(cache.detail?.final_response ?? '', copyRespBtn);
-  });
-
-  // Track sticky bottom on Final Response so scrolling up pauses auto-follow cleanly.
-  responseBox.addEventListener('scroll', () => {
-    const cache = getOrCreateCache(workerId);
-    const near = isNearBottom(responseBox);
-    cache.responsePinnedBottom = near;
-    if (near) {
-      responseJumpBtn.hidden = true;
-    }
-  });
-
-  const onMarkdownLinkClick = (e: MouseEvent) => {
-    const link = (e.target as HTMLElement).closest<HTMLAnchorElement>('a[data-href]');
-    if (link?.dataset.href) {
-      e.preventDefault();
-      void handleLinkClick(link.dataset.href, workerId);
-    }
-  };
-  responseBox.addEventListener('click', onMarkdownLinkClick);
-  turnsBody.addEventListener('click', onMarkdownLinkClick);
-
-  responseJumpBtn.addEventListener('click', () => {
-    const cache = getOrCreateCache(workerId);
-    cache.responsePinnedBottom = true;
-    responseBox.scrollTop = responseBox.scrollHeight;
-    responseJumpBtn.hidden = true;
-  });
-
-  const cardDom: CardDom = {
+  return {
     root,
     summary,
-    expandBtn,
+    openBtn,
     dot,
     name,
     timer,
@@ -1147,150 +1178,19 @@ function createCardDom(workerId: string): CardDom {
     badges,
     actionStrip,
     actionText,
-    detailPanel,
-    alertsBox,
-    responseDetails,
-    openReportBtn,
-    reportHint,
-    respPreviewBtn,
-    respRawBtn,
-    copyRespBtn,
-    responseBox,
-    responseJumpBtn,
-    followupBox,
-    followupInput,
-    followupSendBtn,
-    followupStatus,
-    turnsDetails,
-    turnsSummary,
-    turnsBody,
-    logsDetails,
-    logsSummaryTitle,
-    actTabBtn,
-    rawTabBtn,
-    copyLogsBtn,
-    activityBox,
-    rawLogBox,
-    logsJumpBtn,
-    metaDetails,
-    metaGrid,
   };
-
-  followupSendBtn.addEventListener('click', () => {
-    void handleSendFollowup(workerId, cardDom);
-  });
-
-  followupInput.addEventListener('keydown', (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-      e.preventDefault();
-      void handleSendFollowup(workerId, cardDom);
-    }
-  });
-
-  // Prevent Chromium <details><summary> from toggling when Space/Enter activates nested toolbar buttons (P2-4).
-  for (const controls of root.querySelectorAll<HTMLElement>('summary .section-controls')) {
-    const stopSummaryKey = (e: KeyboardEvent) => {
-      if ((e.key === ' ' || e.key === 'Enter') && (e.target as HTMLElement).closest('button')) {
-        e.stopPropagation();
-      }
-    };
-    controls.addEventListener('keydown', stopSummaryKey);
-    controls.addEventListener('keyup', stopSummaryKey);
-  }
-
-  // Activity vs Raw tab switching inside collapsible summary (prevent toggling <details> when clicking buttons).
-  const switchLogTab = (mode: LogViewMode, e: MouseEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const cache = getOrCreateCache(workerId);
-    logsDetails.open = true;
-    if (cache.logMode !== mode) {
-      cache.logMode = mode;
-      patchExpandedCardIfVisible(workerId);
-      if (
-        mode === 'raw' &&
-        shouldRefreshRawOnTabSwitch(
-          cache.rawLogs.length,
-          cache.rawLogsCursor,
-          cache.detail?.raw_logs_next_seq,
-        )
-      ) {
-        void fetchWorkerDetail(workerId, cache.rawLogs.length === 0);
-      }
-    }
-  };
-
-  actTabBtn.addEventListener('click', (e) => switchLogTab('activity', e));
-  rawTabBtn.addEventListener('click', (e) => switchLogTab('raw', e));
-
-  copyLogsBtn.addEventListener('click', (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const cache = getOrCreateCache(workerId);
-    const text =
-      cache.logMode === 'activity'
-        ? cache.activity
-            .map(
-              (ev) =>
-                `${ev.ts} [${ev.kind}:${ev.state}] ${ev.label}${ev.detail ? ` — ${ev.detail}` : ''}`,
-            )
-            .join('\n')
-        : cache.rawLogs.map((l) => `${l.ts} [${l.stream}] ${l.text}`).join('\n');
-    void copyText(text, copyLogsBtn);
-  });
-
-  const onLogScroll = (box: HTMLElement) => {
-    const cache = getOrCreateCache(workerId);
-    const near = isNearBottom(box);
-    cache.logsPinnedBottom = near;
-    if (near) {
-      logsJumpBtn.hidden = true;
-    }
-  };
-  activityBox.addEventListener('scroll', () => onLogScroll(activityBox));
-  rawLogBox.addEventListener('scroll', () => onLogScroll(rawLogBox));
-
-  logsJumpBtn.addEventListener('click', () => {
-    const cache = getOrCreateCache(workerId);
-    cache.logsPinnedBottom = true;
-    const activeBox = cache.logMode === 'activity' ? activityBox : rawLogBox;
-    activeBox.scrollTop = activeBox.scrollHeight;
-    logsJumpBtn.hidden = true;
-  });
-
-  metaGrid.addEventListener('click', (e) => {
-    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-copy-text]');
-    if (btn?.dataset.copyText) {
-      void copyText(btn.dataset.copyText, btn);
-    }
-  });
-
-  return cardDom;
 }
 
-function activityIcon(evt: ActivityEvent): string {
-  if (evt.state === 'error') return '✗';
-  if (evt.kind === 'init') return '●';
-  if (evt.kind === 'tool') return evt.state === 'active' ? '⚙' : '✓';
-  if (evt.kind === 'subagent') return '↳';
-  if (evt.kind === 'response') return evt.state === 'active' ? '✎' : '✓';
-  if (evt.kind === 'result') return '✓';
-  return '•';
-}
-
-function patchCardSummary(card: CardDom, worker: WorkerSummary, isExpanded: boolean): void {
-  card.root.classList.toggle('expanded', isExpanded);
-  card.expandBtn.setAttribute('aria-expanded', String(isExpanded));
-
+function patchListCard(card: ListCardDom, worker: WorkerSummary): void {
   const nextDotClass = `dot dot-${worker.status}`;
   if (card.dot.className !== nextDotClass) {
     card.dot.className = nextDotClass;
   }
-
   if (card.name.textContent !== worker.name) {
     card.name.textContent = worker.name;
   }
   card.name.title = `${worker.name} (${worker.worker_id})`;
+  card.openBtn.setAttribute('aria-label', `Open ${worker.name} details`);
 
   const clockText = formatClock(liveElapsedMs(worker));
   if (card.timer.textContent !== clockText) {
@@ -1308,42 +1208,11 @@ function patchCardSummary(card: CardDom, worker: WorkerSummary, isExpanded: bool
   card.deleteBtn.hidden = isRunning;
   card.deleteBtn.disabled = isDeleting;
 
-  const isSingleChatFiltered = state.chatSelectValue.startsWith('chat:');
-  const chatBadgeLabel =
-    !isSingleChatFiltered && worker.chat_id
-      ? formatChatDisplayLabel(
-          { chat_id: worker.chat_id, chat_name: worker.chat_name, cwd: worker.cwd },
-          22,
-        )
-      : '';
-
-  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${chatBadgeLabel}|${worker.turn_count}|${worker.exit_code ?? ''}`;
+  const includeChatBadge = !state.chatSelectValue.startsWith('chat:');
+  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${includeChatBadge ? `${worker.chat_id ?? ''}:${worker.chat_name ?? ''}` : ''}|${worker.turn_count}|${worker.exit_code ?? ''}`;
   if (card.badges.dataset.sig !== badgeSig) {
     card.badges.dataset.sig = badgeSig;
-    const permClass = worker.permission_mode === 'workspace-write' ? 'badge-rw' : 'badge-ro';
-    const parts: string[] = [
-      `<span class="badge badge-model" title="Model">${escapeHtml(worker.model ?? 'default')}</span>`,
-    ];
-    if (worker.effort) {
-      parts.push(`<span class="badge badge-effort">effort:${escapeHtml(worker.effort)}</span>`);
-    }
-    parts.push(`<span class="badge ${permClass}">${escapeHtml(worker.permission_mode)}</span>`);
-    if (chatBadgeLabel && worker.chat_id) {
-      const fullTitle = worker.chat_name
-        ? `${worker.chat_name} (${worker.chat_id})`
-        : worker.chat_id;
-      parts.push(
-        `<span class="badge badge-chat" title="${escapeHtml(fullTitle)}">${escapeHtml(chatBadgeLabel)}</span>`,
-      );
-    }
-    if (worker.turn_count > 1) {
-      parts.push(`<span class="badge badge-turn">turn ${worker.turn_count}</span>`);
-    }
-    if (worker.exit_code !== null) {
-      const cls = worker.exit_code === 0 ? 'badge-exit-ok' : 'badge-exit-err';
-      parts.push(`<span class="badge ${cls}">exit ${worker.exit_code}</span>`);
-    }
-    card.badges.innerHTML = parts.join('');
+    card.badges.innerHTML = renderBadgesHtml(worker, includeChatBadge);
   }
 
   const nextActionStripClass = `action-strip status-${worker.status}`;
@@ -1356,168 +1225,426 @@ function patchCardSummary(card: CardDom, worker: WorkerSummary, isExpanded: bool
   }
 }
 
-function patchCardDetail(card: CardDom, worker: WorkerSummary): void {
-  const cache = getOrCreateCache(worker.worker_id);
+function syncListView(): void {
+  syncHeaderControls();
+
+  const visibleWorkers = getFilteredWorkers();
+
+  if (visibleWorkers.length === 0) {
+    for (const card of cardDomById.values()) {
+      card.root.remove();
+    }
+    cardDomById.clear();
+
+    let emptyEl = elWorkerList.querySelector<HTMLElement>('.empty-state');
+    if (!emptyEl) {
+      emptyEl = document.createElement('div');
+      emptyEl.className = 'empty-state';
+      elWorkerList.appendChild(emptyEl);
+    }
+    const viewingSingleChat = state.chatSelectValue.startsWith('chat:');
+    const hasFilterOrSearch = state.filter !== 'all' || state.searchQuery.trim().length > 0;
+    if (state.workers.length === 0) {
+      emptyEl.innerHTML = `<strong>No subagents yet</strong>Dispatch a worker with <code>spawn_subagent</code> to monitor live progress, Markdown reports, and activity here.`;
+    } else if (viewingSingleChat && !hasFilterOrSearch) {
+      emptyEl.innerHTML = `
+        <strong>No subagents in this chat yet</strong>
+        Dispatch a worker with <code>spawn_subagent</code>, or inspect historical subagents from other chats.
+        <div class="empty-actions">
+          <button type="button" class="mini-btn primary-btn" data-action="view-all-chats">View All Chats (${state.workers.length})</button>
+        </div>
+      `;
+    } else {
+      emptyEl.innerHTML = `
+        <strong>No matching subagents</strong>
+        Adjust the conversation selector, search query, or status filter above.
+        <div class="empty-actions">
+          <button type="button" class="mini-btn" data-action="reset-filters">Show All Chats (${state.workers.length})</button>
+        </div>
+      `;
+    }
+    return;
+  }
+
+  elWorkerList.querySelector('.empty-state')?.remove();
+
+  const visibleIds = new Set(visibleWorkers.map((w) => w.worker_id));
+  for (const [id, card] of Array.from(cardDomById.entries())) {
+    if (!visibleIds.has(id)) {
+      card.root.remove();
+      cardDomById.delete(id);
+    }
+  }
+
+  let cursorNode = elWorkerList.firstElementChild;
+  for (const worker of visibleWorkers) {
+    let card = cardDomById.get(worker.worker_id);
+    if (!card) {
+      card = createListCardDom(worker.worker_id);
+      cardDomById.set(worker.worker_id, card);
+    }
+    patchListCard(card, worker);
+    if (card.root !== cursorNode) {
+      elWorkerList.insertBefore(card.root, cursorNode);
+    } else {
+      cursorNode = cursorNode.nextElementSibling;
+    }
+  }
+}
+
+/* ============================
+   Full-Height Detail View Rendering
+   ============================ */
+
+function activityIcon(evt: ActivityEvent): string {
+  if (evt.state === 'error') return '✗';
+  if (evt.kind === 'init') return '●';
+  if (evt.kind === 'tool') return evt.state === 'active' ? '⚙' : '✓';
+  if (evt.kind === 'subagent') return '↳';
+  if (evt.kind === 'response') return evt.state === 'active' ? '✎' : '✓';
+  if (evt.kind === 'result') return '✓';
+  return '•';
+}
+
+function buildActivityFragment(
+  events: ActivityEvent[],
+  openGroups: Set<string>,
+): DocumentFragment {
+  const displayItems = groupActivityEvents(events);
+  const frag = document.createDocumentFragment();
+
+  for (const item of displayItems) {
+    if (item.type === 'read_file_group') {
+      const details = document.createElement('details');
+      details.className = `activity-group act-${item.state}`;
+      details.dataset.groupKey = item.key;
+      if (openGroups.has(item.key)) {
+        details.open = true;
+      }
+      details.addEventListener('toggle', () => {
+        if (details.open) {
+          openGroups.add(item.key);
+        } else {
+          openGroups.delete(item.key);
+        }
+      });
+
+      const groupIcon =
+        item.state === 'error' ? '✗' : item.state === 'active' ? '⚙' : '✓';
+      const errPart = item.errorCount > 0 ? ` (${item.errorCount} err)` : '';
+      const previewHtml = item.previewText
+        ? `<span class="act-detail">${escapeHtml(item.previewText)}</span>`
+        : '';
+      const durHtml =
+        item.totalDurationSeconds !== null
+          ? `<span class="act-dur">${item.totalDurationSeconds.toFixed(1)}s</span>`
+          : '';
+
+      const summaryEl = document.createElement('summary');
+      summaryEl.innerHTML = `<span class="act-icon">${groupIcon}</span><span class="act-body"><span class="act-label">read_file × ${item.items.length}${escapeHtml(errPart)}</span>${previewHtml}${durHtml}</span><span class="act-group-caret" aria-hidden="true">▸</span>`;
+      details.appendChild(summaryEl);
+
+      const listEl = document.createElement('div');
+      listEl.className = 'act-group-items';
+      for (const sub of item.items) {
+        const subRow = document.createElement('div');
+        subRow.className = `activity-item act-${sub.state}`;
+        const subDur =
+          sub.duration_seconds !== undefined
+            ? `<span class="act-dur">${sub.duration_seconds.toFixed(1)}s</span>`
+            : '';
+        const subDetail = sub.detail ? escapeHtml(sub.detail) : '(path)';
+        subRow.innerHTML = `<span class="act-icon">${activityIcon(sub)}</span><span class="act-body"><span class="act-detail" style="margin-left:0">${subDetail}</span>${subDur}</span>`;
+        listEl.appendChild(subRow);
+      }
+      details.appendChild(listEl);
+      frag.appendChild(details);
+    } else {
+      const evt = item.event;
+      const durHtml =
+        evt.duration_seconds !== undefined
+          ? `<span class="act-dur">${evt.duration_seconds.toFixed(1)}s</span>`
+          : '';
+      const detailHtml = evt.detail
+        ? `<span class="act-detail">${escapeHtml(evt.detail)}</span>`
+        : '';
+      const row = document.createElement('div');
+      row.className = `activity-item act-${evt.state}`;
+      row.innerHTML = `<span class="act-icon">${activityIcon(evt)}</span><span class="act-body"><span class="act-label">${escapeHtml(evt.label)}</span>${detailHtml}${durHtml}</span>`;
+      frag.appendChild(row);
+    }
+  }
+
+  return frag;
+}
+
+function countLogicalSteps(events: ActivityEvent[]): number {
+  return groupActivityEvents(events).reduce(
+    (sum, item) => sum + (item.type === 'read_file_group' ? item.items.length : 1),
+    0,
+  );
+}
+
+function patchDetailActivityList(
+  events: ActivityEvent[],
+  cache: WorkerUiCache,
+): void {
+  if (events.length === 0) {
+    if (cache.lastActivitySig !== 'empty' || elDetailActivityBox.childElementCount === 0) {
+      cache.lastActivitySig = 'empty';
+      elDetailActivityBox.innerHTML =
+        '<div class="detail-hint">No activity events captured yet.</div>';
+    }
+    return;
+  }
+
+  const lastEvt = events[events.length - 1];
+  const actSig = `${events.length}:${lastEvt?.seq ?? 0}:${lastEvt?.state ?? ''}`;
+  if (cache.lastActivitySig === actSig) {
+    return;
+  }
+  cache.lastActivitySig = actSig;
+
+  const wasAtBottom = cache.logsPinnedBottom || isNearBottom(elDetailActivityBox);
+  const savedScrollTop = elDetailActivityBox.scrollTop;
+  const frag = buildActivityFragment(events, cache.openActivityGroups);
+
+  elDetailActivityBox.innerHTML = '';
+  elDetailActivityBox.appendChild(frag);
+
+  if (wasAtBottom) {
+    elDetailActivityBox.scrollTop = elDetailActivityBox.scrollHeight;
+    elDetailLogsJump.hidden = true;
+  } else {
+    elDetailActivityBox.scrollTop = savedScrollTop;
+    elDetailLogsJump.hidden = false;
+  }
+}
+
+function patchDetailRawLogList(cache: WorkerUiCache): void {
+  if (cache.rawLogs.length === 0) {
+    if (cache.renderedRawLogCount !== 0 || elDetailRawBox.childElementCount === 0) {
+      cache.renderedRawLogCount = 0;
+      elDetailRawBox.innerHTML =
+        '<div class="detail-hint">No raw diagnostic logs captured yet.</div>';
+    }
+    return;
+  }
+
+  if (cache.renderedRawLogCount === 0) {
+    elDetailRawBox.innerHTML = '';
+  }
+
+  if (cache.renderedRawLogCount >= cache.rawLogs.length) {
+    return;
+  }
+
+  const wasAtBottom = cache.logsPinnedBottom || isNearBottom(elDetailRawBox);
+
+  for (let i = cache.renderedRawLogCount; i < cache.rawLogs.length; i += 1) {
+    const entry = cache.rawLogs[i]!;
+    const cls =
+      entry.stream === 'stderr'
+        ? 'log-stderr'
+        : entry.stream === 'stdout'
+          ? 'log-stdout'
+          : 'log-system';
+    const row = document.createElement('div');
+    row.className = `log-line ${cls}`;
+    row.innerHTML = `<span class="log-tag">[${escapeHtml(entry.stream)}]</span>${escapeHtml(entry.text)}`;
+    elDetailRawBox.appendChild(row);
+  }
+
+  while (elDetailRawBox.childElementCount > MAX_RENDERED_RAW_LOGS) {
+    elDetailRawBox.firstElementChild?.remove();
+  }
+
+  cache.renderedRawLogCount = cache.rawLogs.length;
+
+  if (wasAtBottom) {
+    elDetailRawBox.scrollTop = elDetailRawBox.scrollHeight;
+    elDetailLogsJump.hidden = true;
+  } else {
+    elDetailLogsJump.hidden = false;
+  }
+}
+
+function patchHistoryTurns(
+  priorTurns: TurnRecord[],
+  totalTurns: number,
+  cache: WorkerUiCache,
+): void {
+  if (priorTurns.length === 0) {
+    elDetailHistoryTurns.hidden = true;
+    if (cache.lastHistorySig !== '') {
+      cache.lastHistorySig = '';
+      elDetailHistoryTurns.innerHTML = '';
+    }
+    return;
+  }
+
+  elDetailHistoryTurns.hidden = false;
+  const sig = priorTurns
+    .map((t) => {
+      const turnActs = filterActivityForTurn(cache.activity, t.turn, totalTurns);
+      return `${t.turn}:${t.status}:${t.prompt.length}:${t.response.length}:${turnActs.length}`;
+    })
+    .join('|');
+
+  if (cache.lastHistorySig === sig) {
+    return;
+  }
+  cache.lastHistorySig = sig;
+
+  const frag = document.createDocumentFragment();
+  for (const t of priorTurns) {
+    const details = document.createElement('details');
+    details.className = 'history-turn';
+    details.dataset.turn = String(t.turn);
+    if (cache.openHistoryTurns.has(t.turn)) {
+      details.open = true;
+    }
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        cache.openHistoryTurns.add(t.turn);
+      } else {
+        cache.openHistoryTurns.delete(t.turn);
+      }
+    });
+
+    const preview = summarizeTurnPrompt(t.prompt, 64);
+    const summaryEl = document.createElement('summary');
+    summaryEl.className = 'history-turn-summary';
+    summaryEl.innerHTML = `
+      <span class="dot dot-${escapeHtml(t.status)}"></span>
+      <span class="history-turn-tag">Turn #${t.turn}</span>
+      <span class="history-turn-preview" title="${escapeHtml(preview)}">${escapeHtml(preview)}</span>
+      <span class="elapsed-timer">${formatClock(t.elapsed_ms)}</span>
+      <span class="strip-caret" aria-hidden="true">▸</span>
+    `;
+    details.appendChild(summaryEl);
+
+    const bodyEl = document.createElement('div');
+    bodyEl.className = 'history-turn-body';
+
+    const promptDiv = document.createElement('div');
+    promptDiv.className = 'history-turn-prompt md-body';
+    promptDiv.innerHTML = renderSafeMarkdown(t.prompt, { disableLinks: true });
+    bodyEl.appendChild(promptDiv);
+
+    if (t.error) {
+      const errDiv = document.createElement('div');
+      errDiv.className = 'detail-alert detail-alert-error';
+      errDiv.innerHTML = `<strong>Error:</strong> ${escapeHtml(t.error)}`;
+      bodyEl.appendChild(errDiv);
+    }
+
+    if (t.denied_actions.length > 0) {
+      const names = t.denied_actions.map((d) => d.display_name || d.action).join(', ');
+      const warnDiv = document.createElement('div');
+      warnDiv.className = 'detail-alert detail-alert-warn';
+      warnDiv.innerHTML = `<strong>Denied:</strong> ${escapeHtml(names)}`;
+      bodyEl.appendChild(warnDiv);
+    }
+
+    const turnActs = filterActivityForTurn(cache.activity, t.turn, totalTurns);
+    if (turnActs.length > 0) {
+      const stepCount = countLogicalSteps(turnActs);
+      const stepsDetails = document.createElement('details');
+      stepsDetails.className = 'history-turn-steps';
+      const stepsSum = document.createElement('summary');
+      stepsSum.innerHTML = `<span>Steps (${stepCount})</span><span class="strip-caret" aria-hidden="true">▸</span>`;
+      stepsDetails.appendChild(stepsSum);
+
+      const stepsBody = document.createElement('div');
+      stepsBody.className = 'history-turn-steps-body';
+      stepsBody.appendChild(buildActivityFragment(turnActs, cache.openActivityGroups));
+      stepsDetails.appendChild(stepsBody);
+      bodyEl.appendChild(stepsDetails);
+    }
+
+    const respHead = document.createElement('div');
+    respHead.className = 'history-turn-response-head';
+    respHead.innerHTML = `
+      <span class="section-title">Response</span>
+      <button type="button" class="mini-btn" data-copy-turn="${t.turn}">Copy</button>
+    `;
+    bodyEl.appendChild(respHead);
+
+    const respDiv = document.createElement('div');
+    respDiv.className = 'history-turn-response md-body';
+    respDiv.innerHTML = t.response.trim()
+      ? renderSafeMarkdown(t.response)
+      : '<div class="response-waiting">(no response text)</div>';
+    bodyEl.appendChild(respDiv);
+
+    details.appendChild(bodyEl);
+    frag.appendChild(details);
+  }
+
+  elDetailHistoryTurns.innerHTML = '';
+  elDetailHistoryTurns.appendChild(frag);
+}
+
+function syncDetailView(): void {
+  const workerId = state.selectedWorkerId;
+  if (!workerId) {
+    return;
+  }
+  const worker = state.workers.find((w) => w.worker_id === workerId);
+  if (!worker) {
+    closeDetailView();
+    return;
+  }
+
+  const cache = getOrCreateCache(workerId);
+  const switchingWorker = state.renderedDetailWorkerId !== workerId;
+  if (switchingWorker) {
+    state.renderedDetailWorkerId = workerId;
+    resetDetailRenderSignatures(cache);
+    elDetailRawBox.innerHTML = '';
+    elDetailActivityBox.innerHTML = '';
+    elDetailHistoryTurns.innerHTML = '';
+    elDetailLogsJump.hidden = true;
+    elDetailThreadJump.hidden = true;
+    elDetailFollowupInput.value = cache.followupDraft;
+    autoResizeFollowupInput();
+  }
+
   const detail = cache.detail;
 
-  // Smart default collapse state for Activity drawer:
-  // open automatically for running/failed cards; stay collapsed for completed cards so Markdown gets space.
-  if (!cache.logsAutoOpened && detail) {
-    cache.logsAutoOpened = true;
-    card.logsDetails.open = worker.status === 'running' || worker.status === 'failed';
+  // 1. Header identity, controls & badges
+  elDetailDot.className = `dot dot-${worker.status}`;
+  if (elDetailName.textContent !== worker.name) {
+    elDetailName.textContent = worker.name;
+    elDetailName.title = `${worker.name} (${worker.worker_id})`;
+  }
+  elDetailTimer.textContent = formatClock(liveElapsedMs(worker));
+
+  const isRunning = worker.status === 'running';
+  const isStopping = state.stoppingIds.has(workerId);
+  const isDeleting = state.deletingIds.has(workerId);
+
+  elDetailStopBtn.hidden = !isRunning;
+  elDetailStopBtn.disabled = isStopping;
+  elDetailStopBtn.textContent = isStopping ? 'Stopping…' : 'Stop';
+
+  elDetailDeleteBtn.hidden = isRunning;
+  elDetailDeleteBtn.disabled = isDeleting;
+
+  elDetailOpenReportBtn.hidden = !detail?.report_path;
+
+  elDetailInfoBtn.classList.toggle('active', cache.infoOpen);
+  elDetailInfoBtn.setAttribute('aria-expanded', String(cache.infoOpen));
+  elDetailInfoDrawer.hidden = !cache.infoOpen;
+
+  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${worker.chat_id ?? ''}:${worker.chat_name ?? ''}|${worker.turn_count}|${worker.exit_code ?? ''}`;
+  if (elDetailBadges.dataset.sig !== badgeSig || switchingWorker) {
+    elDetailBadges.dataset.sig = badgeSig;
+    elDetailBadges.innerHTML = renderBadgesHtml(worker, true);
   }
 
-  // 1. Alerts (errors / denied permissions / detail fetch error)
-  const alertsSig = `${cache.detailError ?? ''}|${detail?.error ?? ''}|${(detail?.denied_actions ?? []).map((d) => d.action).join(',')}`;
-  if (cache.lastAlertsSig !== alertsSig) {
-    cache.lastAlertsSig = alertsSig;
-    const alerts: string[] = [];
-    if (cache.detailError) {
-      alerts.push(
-        `<div class="detail-alert detail-alert-error"><strong>Load error:</strong> ${escapeHtml(cache.detailError)}</div>`,
-      );
-    }
-    if (detail?.error) {
-      alerts.push(
-        `<div class="detail-alert detail-alert-error"><strong>Error:</strong> ${escapeHtml(detail.error)}</div>`,
-      );
-    }
-    if (detail && detail.denied_actions.length > 0) {
-      const names = detail.denied_actions.map((d) => d.display_name || d.action).join(', ');
-      alerts.push(
-        `<div class="detail-alert detail-alert-warn"><strong>Headless permissions denied:</strong> ${escapeHtml(names)}</div>`,
-      );
-    }
-    card.alertsBox.innerHTML = alerts.join('');
-    card.alertsBox.hidden = alerts.length === 0;
-  }
-
-  // 2. Open (.md) button & hint
-  const hasReport = Boolean(detail?.report_path);
-  card.openReportBtn.hidden = !hasReport;
-  if (cache.reportHint) {
-    card.reportHint.hidden = false;
-    card.reportHint.textContent = cache.reportHint;
-  } else {
-    card.reportHint.hidden = true;
-  }
-
-  // 3. Final Response — ONLY touch DOM when text or view mode actually changed!
-  const isRespPreview = cache.responseMode === 'preview';
-  card.respPreviewBtn.classList.toggle('active', isRespPreview);
-  card.respPreviewBtn.setAttribute('aria-pressed', String(isRespPreview));
-  card.respRawBtn.classList.toggle('active', !isRespPreview);
-  card.respRawBtn.setAttribute('aria-pressed', String(!isRespPreview));
-
-  const responseText = detail
-    ? detail.final_response
-    : cache.loading
-      ? 'Loading worker details…'
-      : '';
-  const responseSig = `${cache.loading ? 'L' : 'R'}|${cache.responseMode}|${detail?.turn_count ?? 0}|${responseText.length}|${responseText.slice(-40)}`;
-
-  if (cache.lastResponseSig !== responseSig) {
-    const wasAtBottom = isNearBottom(card.responseBox);
-    const savedScrollTop = card.responseBox.scrollTop;
-    const hadContentBefore = cache.lastResponseSig !== '';
-    cache.lastResponseSig = responseSig;
-
-    if (cache.responseMode === 'raw') {
-      card.responseBox.className = 'response-box response-raw';
-      card.responseBox.textContent = responseText || '(no response text yet)';
-    } else {
-      card.responseBox.className = 'response-box md-body';
-      card.responseBox.innerHTML = renderSafeMarkdown(responseText);
-    }
-
-    if (hadContentBefore && worker.status === 'running') {
-      if (wasAtBottom || cache.responsePinnedBottom) {
-        card.responseBox.scrollTop = card.responseBox.scrollHeight;
-        card.responseJumpBtn.hidden = true;
-      } else {
-        card.responseBox.scrollTop = savedScrollTop;
-        card.responseJumpBtn.hidden = false;
-      }
-    } else if (hadContentBefore) {
-      card.responseBox.scrollTop = savedScrollTop;
-    }
-  }
-
-  // 3.5 Follow-up Composer (shown for non-running workers with a resumable conversation_id)
-  const canFollowup = worker.status !== 'running' && Boolean(detail?.conversation_id);
-  card.followupBox.hidden = !canFollowup;
-  if (canFollowup) {
-    card.followupInput.disabled = cache.sendingFollowup;
-    card.followupSendBtn.disabled = cache.sendingFollowup;
-    card.followupSendBtn.textContent = cache.sendingFollowup ? 'Sending…' : 'Send Follow-up';
-    card.followupStatus.textContent = cache.followupError ? `Error: ${cache.followupError}` : '';
-  }
-
-  // 4. Task Prompt & Multi-Turn Timeline (includes collapsible historical turn responses!)
-  const turns: TurnRecord[] = detail?.turns ?? [];
-  const turnsSig = turns
-    .map((t) => `${t.turn}:${t.status}:${t.prompt.length}:${t.response.length}`)
-    .join('|');
-  if (turns.length > 0) {
-    card.turnsDetails.hidden = false;
-    card.turnsSummary.textContent =
-      turns.length > 1 ? `Prompt & Turn History (${turns.length} turns)` : 'Task Prompt';
-    if (cache.lastTurnsSig !== turnsSig) {
-      cache.lastTurnsSig = turnsSig;
-      card.turnsBody.innerHTML = turns
-        .map((t) => {
-          const respBlock = t.response.trim()
-            ? `<details class="turn-resp-details">
-                 <summary>Response (${t.response.length} chars)</summary>
-                 <div class="turn-response md-body">${renderSafeMarkdown(t.response)}</div>
-               </details>`
-            : '';
-          return `
-            <div class="turn-card">
-              <div class="turn-header">
-                <span>Turn #${t.turn} · ${escapeHtml(t.status)}</span>
-                <span class="elapsed-timer">${formatClock(t.elapsed_ms)}</span>
-              </div>
-              <div class="turn-prompt md-body">${renderSafeMarkdown(t.prompt, { disableLinks: true })}</div>
-              ${respBlock}
-            </div>
-          `;
-        })
-        .join('');
-    }
-  } else {
-    card.turnsDetails.hidden = true;
-  }
-
-  // 5. Activity / Raw Logs (incremental DOM append!)
-  const isAct = cache.logMode === 'activity';
-  card.actTabBtn.classList.toggle('active', isAct);
-  card.actTabBtn.setAttribute('aria-pressed', String(isAct));
-  card.rawTabBtn.classList.toggle('active', !isAct);
-  card.rawTabBtn.setAttribute('aria-pressed', String(!isAct));
-  card.activityBox.hidden = !isAct;
-  card.rawLogBox.hidden = isAct;
-
-  const logicalActSteps = isAct
-    ? groupActivityEvents(cache.activity).reduce(
-        (sum, item) => sum + (item.type === 'read_file_group' ? item.items.length : 1),
-        0,
-      )
-    : 0;
-  const logTitle = isAct
-    ? `Activity (${logicalActSteps})`
-    : `Raw Logs (${cache.rawLogs.length}${detail && detail.dropped_log_lines > 0 ? ` · ${detail.dropped_log_lines} dropped` : ''})`;
-  if (card.logsSummaryTitle.textContent !== logTitle) {
-    card.logsSummaryTitle.textContent = logTitle;
-  }
-
-  if (isAct) {
-    patchActivityList(card, cache);
-  } else {
-    patchRawLogList(card, cache);
-  }
-
-  // 6. Execution Info metadata
+  // 2. Collapsible Info Drawer metadata
   if (detail) {
     const usageStr = detail.usage
       ? `in=${detail.usage.input_tokens ?? 0} · out=${detail.usage.output_tokens ?? 0} · total=${detail.usage.total_tokens ?? 0}`
@@ -1534,7 +1661,7 @@ function patchCardDetail(card: CardDom, worker: WorkerSummary): void {
     const metaSig = `${detail.command_preview}|${detail.cwd}|${chatMetaValue}|${detail.exit_code ?? ''}|${detail.signal ?? ''}|${detail.conversation_id ?? ''}|${detail.report_path ?? ''}|${usageStr}|${totalUsageStr}`;
     if (cache.lastMetaSig !== metaSig) {
       cache.lastMetaSig = metaSig;
-      card.metaGrid.innerHTML = `
+      elDetailMetaGrid.innerHTML = `
         <div class="meta-row">
           <span class="meta-label">Command (redacted)</span>
           <span class="meta-value">${escapeHtml(detail.command_preview)}</span>
@@ -1586,258 +1713,261 @@ function patchCardDetail(card: CardDom, worker: WorkerSummary): void {
         }
       `;
     }
+  } else if (switchingWorker) {
+    elDetailMetaGrid.innerHTML = '<div class="detail-hint">Loading execution info…</div>';
   }
-}
 
-function patchActivityList(card: CardDom, cache: WorkerUiCache): void {
-  if (cache.activity.length === 0) {
-    if (cache.lastActivitySig !== 'empty' || card.activityBox.childElementCount === 0) {
-      cache.lastActivitySig = 'empty';
-      card.activityBox.innerHTML =
-        '<div class="detail-hint">No activity events captured yet.</div>';
+  // 3. Alerts & Report Hint
+  const alertsSig = `${cache.detailError ?? ''}|${detail?.error ?? ''}|${(detail?.denied_actions ?? []).map((d) => d.action).join(',')}`;
+  if (cache.lastAlertsSig !== alertsSig) {
+    cache.lastAlertsSig = alertsSig;
+    const alerts: string[] = [];
+    if (cache.detailError) {
+      alerts.push(
+        `<div class="detail-alert detail-alert-error"><strong>Load error:</strong> ${escapeHtml(cache.detailError)}</div>`,
+      );
     }
-    return;
-  }
-
-  const lastEvt = cache.activity[cache.activity.length - 1];
-  const actSig = `${cache.activity.length}:${lastEvt?.seq ?? 0}:${lastEvt?.state ?? ''}`;
-  if (cache.lastActivitySig === actSig) {
-    return;
-  }
-  cache.lastActivitySig = actSig;
-
-  const wasAtBottom = cache.logsPinnedBottom || isNearBottom(card.activityBox);
-  const savedScrollTop = card.activityBox.scrollTop;
-  const displayItems = groupActivityEvents(cache.activity);
-
-  const frag = document.createDocumentFragment();
-  for (const item of displayItems) {
-    if (item.type === 'read_file_group') {
-      const details = document.createElement('details');
-      details.className = `activity-group act-${item.state}`;
-      details.dataset.groupKey = item.key;
-      if (cache.openActivityGroups.has(item.key)) {
-        details.open = true;
-      }
-      details.addEventListener('toggle', () => {
-        if (details.open) {
-          cache.openActivityGroups.add(item.key);
-        } else {
-          cache.openActivityGroups.delete(item.key);
-        }
-      });
-
-      const groupIcon =
-        item.state === 'error' ? '✗' : item.state === 'active' ? '⚙' : '✓';
-      const errPart = item.errorCount > 0 ? ` (${item.errorCount} err)` : '';
-      const previewHtml = item.previewText
-        ? `<span class="act-detail">${escapeHtml(item.previewText)}</span>`
-        : '';
-      const durHtml =
-        item.totalDurationSeconds !== null
-          ? `<span class="act-dur">${item.totalDurationSeconds.toFixed(1)}s</span>`
-          : '';
-
-      const summaryEl = document.createElement('summary');
-      summaryEl.innerHTML = `<span class="act-icon">${groupIcon}</span><span class="act-body"><span class="act-label">read_file × ${item.items.length}${escapeHtml(errPart)}</span>${previewHtml}${durHtml}</span><span class="act-group-caret" aria-hidden="true">▸</span>`;
-      details.appendChild(summaryEl);
-
-      const listEl = document.createElement('div');
-      listEl.className = 'act-group-items';
-      for (const sub of item.items) {
-        const subRow = document.createElement('div');
-        subRow.className = `activity-item act-${sub.state}`;
-        const subDur =
-          sub.duration_seconds !== undefined
-            ? `<span class="act-dur">${sub.duration_seconds.toFixed(1)}s</span>`
-            : '';
-        const subDetail = sub.detail ? escapeHtml(sub.detail) : '(path)';
-        subRow.innerHTML = `<span class="act-icon">${activityIcon(sub)}</span><span class="act-body"><span class="act-detail" style="margin-left:0">${subDetail}</span>${subDur}</span>`;
-        listEl.appendChild(subRow);
-      }
-      details.appendChild(listEl);
-      frag.appendChild(details);
-    } else {
-      const evt = item.event;
-      const durHtml =
-        evt.duration_seconds !== undefined
-          ? `<span class="act-dur">${evt.duration_seconds.toFixed(1)}s</span>`
-          : '';
-      const detailHtml = evt.detail
-        ? `<span class="act-detail">${escapeHtml(evt.detail)}</span>`
-        : '';
-      const row = document.createElement('div');
-      row.className = `activity-item act-${evt.state}`;
-      row.innerHTML = `<span class="act-icon">${activityIcon(evt)}</span><span class="act-body"><span class="act-label">${escapeHtml(evt.label)}</span>${detailHtml}${durHtml}</span>`;
-      frag.appendChild(row);
+    if (detail?.error) {
+      alerts.push(
+        `<div class="detail-alert detail-alert-error"><strong>Error:</strong> ${escapeHtml(detail.error)}</div>`,
+      );
     }
+    if (detail && detail.denied_actions.length > 0) {
+      const names = detail.denied_actions.map((d) => d.display_name || d.action).join(', ');
+      alerts.push(
+        `<div class="detail-alert detail-alert-warn"><strong>Headless permissions denied:</strong> ${escapeHtml(names)}</div>`,
+      );
+    }
+    elDetailAlerts.innerHTML = alerts.join('');
+    elDetailAlerts.hidden = alerts.length === 0;
   }
 
-  card.activityBox.innerHTML = '';
-  card.activityBox.appendChild(frag);
-
-  if (wasAtBottom) {
-    card.activityBox.scrollTop = card.activityBox.scrollHeight;
-    card.logsJumpBtn.hidden = true;
+  if (cache.reportHint) {
+    elDetailReportHint.hidden = false;
+    elDetailReportHint.textContent = cache.reportHint;
   } else {
-    card.activityBox.scrollTop = savedScrollTop;
-    card.logsJumpBtn.hidden = false;
-  }
-}
-
-function patchRawLogList(card: CardDom, cache: WorkerUiCache): void {
-  if (cache.rawLogs.length === 0) {
-    if (card.rawLogBox.childElementCount === 0) {
-      card.rawLogBox.innerHTML =
-        '<div class="detail-hint">No raw diagnostic logs captured yet.</div>';
-    }
-    return;
+    elDetailReportHint.hidden = true;
+    elDetailReportHint.textContent = '';
   }
 
-  if (cache.renderedRawLogCount === 0) {
-    card.rawLogBox.innerHTML = '';
+  // 4. Turn progression & Prior Turns (Gmail-style collapsed Turn 1..N-1)
+  if (shouldResetTurnDisclosure(cache.lastSeenTurnCount, worker.turn_count)) {
+    cache.promptOpen = false;
+    cache.stepsOpen = false;
+    cache.stepsInitialized = false;
+    cache.lastStepsStatus = null;
+    cache.threadPinnedBottom = true;
   }
+  cache.lastSeenTurnCount = Math.max(cache.lastSeenTurnCount, worker.turn_count);
 
-  if (cache.renderedRawLogCount >= cache.rawLogs.length) {
-    return;
-  }
+  const turnView = resolveDetailTurnView({
+    workerTurnCount: worker.turn_count,
+    workerPromptPreview: worker.prompt_preview ?? '',
+    detail,
+  });
+  const { totalTurns, priorTurns, latestTurnNum, latestPrompt, responseText, detailBehindTurn } =
+    turnView;
 
-  const wasAtBottom = cache.logsPinnedBottom || isNearBottom(card.rawLogBox);
+  patchHistoryTurns(priorTurns, totalTurns, cache);
 
-  for (let i = cache.renderedRawLogCount; i < cache.rawLogs.length; i += 1) {
-    const entry = cache.rawLogs[i]!;
-    const cls =
-      entry.stream === 'stderr'
-        ? 'log-stderr'
-        : entry.stream === 'stdout'
-          ? 'log-stdout'
-          : 'log-system';
-    const row = document.createElement('div');
-    row.className = `log-line ${cls}`;
-    row.innerHTML = `<span class="log-tag">[${escapeHtml(entry.stream)}]</span>${escapeHtml(entry.text)}`;
-    card.rawLogBox.appendChild(row);
-  }
-
-  while (card.rawLogBox.childElementCount > MAX_RENDERED_RAW_LOGS) {
-    card.rawLogBox.firstElementChild?.remove();
-  }
-
-  cache.renderedRawLogCount = cache.rawLogs.length;
-
-  if (wasAtBottom) {
-    card.rawLogBox.scrollTop = card.rawLogBox.scrollHeight;
-    card.logsJumpBtn.hidden = true;
+  if (totalTurns > 1) {
+    elDetailTurnDivider.hidden = false;
+    elDetailTurnLabel.textContent = `Turn #${latestTurnNum} · Latest`;
   } else {
-    card.logsJumpBtn.hidden = false;
+    elDetailTurnDivider.hidden = true;
   }
-}
 
-function patchExpandedCardIfVisible(workerId: string): void {
-  if (state.expandedId !== workerId) return;
-  const worker = state.workers.find((w) => w.worker_id === workerId);
-  const card = cardDomById.get(workerId);
-  if (worker && card) {
-    patchCardDetail(card, worker);
+  // 5. Latest Turn: Pure Task Prompt Strip (NO duplicate response inside!)
+  elDetailPromptStrip.dataset.workerId = workerId;
+  if (latestPrompt.trim()) {
+    elDetailPromptStrip.hidden = false;
+    const promptSig = `${latestTurnNum}:${latestPrompt.length}:${latestPrompt.slice(0, 48)}`;
+    if (cache.lastPromptSig !== promptSig) {
+      cache.lastPromptSig = promptSig;
+      elDetailPromptPreview.textContent = summarizeTurnPrompt(latestPrompt, 76);
+      elDetailPromptBody.innerHTML = renderSafeMarkdown(latestPrompt, { disableLinks: true });
+    }
+    if (elDetailPromptStrip.open !== cache.promptOpen) {
+      pendingPromptSync = { workerId, open: cache.promptOpen };
+      elDetailPromptStrip.open = cache.promptOpen;
+    }
+  } else {
+    elDetailPromptStrip.hidden = true;
   }
-}
 
-function syncHeaderAndCards(): void {
-  syncHeaderControls();
+  // 6. Latest Turn: Antigravity-Style Shimmering Collapsible Steps Strip
+  elDetailStepsStrip.dataset.workerId = workerId;
+  const latestEvents = filterActivityForTurn(cache.activity, latestTurnNum, totalTurns);
+  const logicalSteps = countLogicalSteps(latestEvents);
+  const stepsSummary = computeStepsSummaryLabel({
+    status: worker.status,
+    logicalStepCount: logicalSteps,
+    currentAction: worker.current_action,
+    elapsedLabel: formatClock(liveElapsedMs(worker)),
+  });
 
-  const visibleWorkers = getFilteredWorkers();
+  elDetailStepsStrip.className = `steps-strip is-${worker.status}`;
+  elDetailStepsIcon.textContent =
+    worker.status === 'running'
+      ? '●'
+      : worker.status === 'completed'
+        ? '✓'
+        : worker.status === 'failed'
+          ? '✗'
+          : '■';
+  elDetailStepsPrimary.textContent = stepsSummary.primary;
+  elDetailStepsSecondary.textContent = stepsSummary.secondary;
+  elDetailStepsSecondary.title = stepsSummary.secondary;
 
-  if (visibleWorkers.length === 0) {
-    for (const card of cardDomById.values()) {
-      card.root.remove();
-    }
-    cardDomById.clear();
+  const nextStepsOpen = computeStepsAutoOpen({
+    status: worker.status,
+    prevStatus: cache.lastStepsStatus,
+    currentlyOpen: cache.stepsOpen,
+    initialized: cache.stepsInitialized,
+  });
+  cache.stepsOpen = nextStepsOpen;
+  cache.stepsInitialized = true;
+  cache.lastStepsStatus = worker.status;
 
-    let emptyEl = elWorkerList.querySelector<HTMLElement>('.empty-state');
-    if (!emptyEl) {
-      emptyEl = document.createElement('div');
-      emptyEl.className = 'empty-state';
-      elWorkerList.appendChild(emptyEl);
-    }
-    const viewingSingleChat = state.chatSelectValue.startsWith('chat:');
-    const hasFilterOrSearch = state.filter !== 'all' || state.searchQuery.trim().length > 0;
-    if (state.workers.length === 0) {
-      emptyEl.innerHTML = `<strong>No subagents yet</strong>Dispatch a worker with <code>spawn_subagent</code> to monitor live progress, Markdown reports, and activity here.`;
-    } else if (viewingSingleChat && !hasFilterOrSearch) {
-      emptyEl.innerHTML = `
-        <strong>No subagents in this chat yet</strong>
-        Dispatch a worker with <code>spawn_subagent</code>, or inspect historical subagents from other chats.
-        <div class="empty-actions">
-          <button type="button" class="mini-btn primary-btn" data-action="view-all-chats">View All Chats (${state.workers.length})</button>
-        </div>
-      `;
+  const wasStepsOpen = elDetailStepsStrip.open;
+  if (wasStepsOpen !== cache.stepsOpen) {
+    pendingStepsSync = { workerId, open: cache.stepsOpen };
+    elDetailStepsStrip.open = cache.stepsOpen;
+  }
+  const stepsJustOpened = !wasStepsOpen && cache.stepsOpen;
+
+  const isAct = cache.logMode === 'activity';
+  elDetailTabActivity.classList.toggle('active', isAct);
+  elDetailTabActivity.setAttribute('aria-pressed', String(isAct));
+  elDetailTabRaw.classList.toggle('active', !isAct);
+  elDetailTabRaw.setAttribute('aria-pressed', String(!isAct));
+  elDetailActivityBox.hidden = !isAct;
+  elDetailRawBox.hidden = isAct;
+
+  if (isAct) {
+    patchDetailActivityList(latestEvents, cache);
+  } else {
+    patchDetailRawLogList(cache);
+  }
+
+  if (
+    (stepsJustOpened || (switchingWorker && cache.stepsOpen)) &&
+    (worker.status === 'running' || worker.status === 'failed') &&
+    cache.logsPinnedBottom
+  ) {
+    const activeBox = isAct ? elDetailActivityBox : elDetailRawBox;
+    activeBox.scrollTop = activeBox.scrollHeight;
+    elDetailLogsJump.hidden = true;
+  }
+
+  // 7. Latest Turn: Full-Width Response Prose
+  const isRespPreview = cache.responseMode === 'preview';
+  elDetailRespPreview.classList.toggle('active', isRespPreview);
+  elDetailRespPreview.setAttribute('aria-pressed', String(isRespPreview));
+  elDetailRespRaw.classList.toggle('active', !isRespPreview);
+  elDetailRespRaw.setAttribute('aria-pressed', String(!isRespPreview));
+
+  elDetailStreamingPill.hidden = !(isRunning && !detailBehindTurn && responseText.length > 0);
+
+  const responseSig = `${cache.loading ? 'L' : 'R'}|${detailBehindTurn ? 'B' : 'S'}|${worker.status}|${cache.responseMode}|${latestTurnNum}|${responseText.length}|${responseText.slice(-40)}`;
+  if (cache.lastResponseSig !== responseSig) {
+    const wasAtBottom = isNearBottom(elDetailThread);
+    const savedScrollTop = elDetailThread.scrollTop;
+    const hadContentBefore = cache.lastResponseSig !== '' && !switchingWorker;
+    cache.lastResponseSig = responseSig;
+
+    if (!detail && cache.loading) {
+      elDetailResponseBox.className = 'response-prose';
+      elDetailResponseBox.innerHTML = '<div class="response-waiting">Loading details…</div>';
+    } else if (!responseText.trim()) {
+      elDetailResponseBox.className = 'response-prose';
+      elDetailResponseBox.innerHTML = isRunning
+        ? '<div class="response-waiting">Waiting for response…</div>'
+        : '<div class="response-waiting">(no response text)</div>';
+    } else if (cache.responseMode === 'raw') {
+      elDetailResponseBox.className = 'response-prose response-raw';
+      elDetailResponseBox.textContent = responseText;
     } else {
-      emptyEl.innerHTML = `
-        <strong>No matching subagents</strong>
-        Adjust the conversation selector, search query, or status filter above.
-        <div class="empty-actions">
-          <button type="button" class="mini-btn" data-action="reset-filters">Show All Chats (${state.workers.length})</button>
-        </div>
-      `;
+      elDetailResponseBox.className = 'response-prose md-body';
+      elDetailResponseBox.innerHTML = renderSafeMarkdown(responseText);
     }
-    return;
-  }
 
-  // Remove empty state if present
-  elWorkerList.querySelector('.empty-state')?.remove();
-
-  const visibleIds = new Set(visibleWorkers.map((w) => w.worker_id));
-  for (const [id, card] of Array.from(cardDomById.entries())) {
-    if (!visibleIds.has(id)) {
-      card.root.remove();
-      cardDomById.delete(id);
+    if (hadContentBefore && isRunning && responseText.length > 0) {
+      if (wasAtBottom || cache.threadPinnedBottom) {
+        elDetailThread.scrollTop = elDetailThread.scrollHeight;
+        elDetailThreadJump.hidden = true;
+      } else {
+        elDetailThread.scrollTop = savedScrollTop;
+        elDetailThreadJump.hidden = false;
+      }
+    } else if (hadContentBefore) {
+      elDetailThread.scrollTop = savedScrollTop;
     }
   }
 
-  // Keyed in-place reconciliation: preserve existing DOM elements and scroll/selection state!
-  let cursorNode = elWorkerList.firstElementChild;
-  for (const worker of visibleWorkers) {
-    let card = cardDomById.get(worker.worker_id);
-    if (!card) {
-      card = createCardDom(worker.worker_id);
-      cardDomById.set(worker.worker_id, card);
-    }
-
-    const isExpanded = state.expandedId === worker.worker_id;
-    patchCardSummary(card, worker, isExpanded);
-    card.detailPanel.hidden = !isExpanded;
-    if (isExpanded) {
-      patchCardDetail(card, worker);
-    }
-
-    if (card.root !== cursorNode) {
-      elWorkerList.insertBefore(card.root, cursorNode);
+  // 8. Sticky Bottom Single-Line Follow-up Bar
+  const canFollowup = !isRunning && Boolean(detail?.conversation_id);
+  elDetailFollowupBar.hidden = !canFollowup;
+  if (canFollowup) {
+    elDetailFollowupInput.disabled = cache.sendingFollowup;
+    elDetailFollowupSend.disabled = cache.sendingFollowup;
+    elDetailFollowupSend.textContent = cache.sendingFollowup ? '…' : 'Send';
+    if (cache.followupError) {
+      elDetailFollowupStatus.hidden = false;
+      elDetailFollowupStatus.textContent = `Error: ${cache.followupError}`;
     } else {
-      cursorNode = cursorNode.nextElementSibling;
+      elDetailFollowupStatus.hidden = true;
+      elDetailFollowupStatus.textContent = '';
     }
   }
 }
 
-// Smooth 1-second live elapsed clock tick for running cards.
+function syncDetailViewIfActive(workerId: string): void {
+  if (state.selectedWorkerId === workerId) {
+    syncDetailView();
+  }
+}
+
+function syncActiveView(): void {
+  if (state.selectedWorkerId) {
+    syncHeaderControls();
+    syncDetailView();
+  } else {
+    syncListView();
+  }
+}
+
+/* ============================
+   Event Listeners & Timers
+   ============================ */
+
+// Smooth 1-second live elapsed clock tick for running workers in both Master and Detail views.
 window.setInterval(() => {
   if (state.counts.running === 0) return;
-  for (const worker of state.workers) {
-    if (worker.status !== 'running') continue;
-    const card = cardDomById.get(worker.worker_id);
-    if (card) {
-      card.timer.textContent = formatClock(liveElapsedMs(worker));
+  if (state.selectedWorkerId) {
+    const active = state.workers.find((w) => w.worker_id === state.selectedWorkerId);
+    if (active && active.status === 'running') {
+      elDetailTimer.textContent = formatClock(liveElapsedMs(active));
+    }
+  } else {
+    for (const worker of state.workers) {
+      if (worker.status !== 'running') continue;
+      const card = cardDomById.get(worker.worker_id);
+      if (card) {
+        card.timer.textContent = formatClock(liveElapsedMs(worker));
+      }
     }
   }
 }, TIMER_TICK_MS);
 
-// Header controls listeners
+// Master List header controls
 elFilterBar.addEventListener('click', (event) => {
   const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('.filter-chip');
   if (!btn || !btn.dataset.filter) return;
   state.filter = btn.dataset.filter as FilterMode;
-  syncHeaderAndCards();
+  syncListView();
 });
 
-// WAI-ARIA tablist keyboard navigation (ArrowLeft / ArrowRight / Home / End) (P2-4).
 elFilterBar.addEventListener('keydown', (event) => {
   const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
   if (!keys.includes(event.key)) return;
@@ -1859,7 +1989,7 @@ elFilterBar.addEventListener('keydown', (event) => {
   targetTab.focus();
   if (targetTab.dataset.filter) {
     state.filter = targetTab.dataset.filter as FilterMode;
-    syncHeaderAndCards();
+    syncListView();
   }
 });
 
@@ -1869,27 +1999,86 @@ elWorkerList.addEventListener('click', (event) => {
   if (btn.dataset.action === 'view-all-chats') {
     state.chatSelectValue = '';
     state.followActiveChat = false;
-    syncHeaderAndCards();
+    syncListView();
   } else if (btn.dataset.action === 'reset-filters') {
     state.chatSelectValue = '';
     state.followActiveChat = false;
     state.filter = 'all';
     state.searchQuery = '';
     elSearchInput.value = '';
-    syncHeaderAndCards();
+    syncListView();
   }
 });
 
-elChatSelect.addEventListener('change', () => {
-  state.chatSelectValue = elChatSelect.value;
-  state.followActiveChat =
-    state.activeChatId !== null && state.chatSelectValue === `chat:${state.activeChatId}`;
-  syncHeaderAndCards();
+// Custom Chat Dropdown listeners
+elChatTrigger.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setChatMenuOpen(!state.chatMenuOpen);
+});
+
+elChatTrigger.addEventListener('keydown', (event) => {
+  const count = state.chatMenuOptions.length;
+  if (count === 0) return;
+
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault();
+    if (!state.chatMenuOpen) {
+      setChatMenuOpen(true);
+      return;
+    }
+    const delta = event.key === 'ArrowDown' ? 1 : -1;
+    state.chatMenuFocusIndex =
+      (state.chatMenuFocusIndex < 0 ? 0 : state.chatMenuFocusIndex + delta + count) % count;
+    syncChatMenuFocusVisuals();
+  } else if (event.key === 'Home' && state.chatMenuOpen) {
+    event.preventDefault();
+    state.chatMenuFocusIndex = 0;
+    syncChatMenuFocusVisuals();
+  } else if (event.key === 'End' && state.chatMenuOpen) {
+    event.preventDefault();
+    state.chatMenuFocusIndex = count - 1;
+    syncChatMenuFocusVisuals();
+  } else if ((event.key === 'Enter' || event.key === ' ') && state.chatMenuOpen) {
+    event.preventDefault();
+    const target = state.chatMenuOptions[state.chatMenuFocusIndex];
+    if (target) {
+      selectChatOption(target.value, true);
+    } else {
+      setChatMenuOpen(false, true);
+    }
+  } else if (event.key === 'Escape' && state.chatMenuOpen) {
+    event.preventDefault();
+    setChatMenuOpen(false, true);
+  } else if (event.key === 'Tab' && state.chatMenuOpen) {
+    setChatMenuOpen(false);
+  }
+});
+
+elChatMenu.addEventListener('mousedown', (event) => {
+  // Keep keyboard focus on #chat-select-trigger when clicking group labels, dividers, or padding.
+  event.preventDefault();
+});
+
+elChatMenu.addEventListener('click', (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('.chat-option');
+  if (!btn || btn.dataset.value === undefined) return;
+  event.stopPropagation();
+  selectChatOption(btn.dataset.value, true);
+});
+
+elChatMenu.addEventListener('mousemove', (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('.chat-option');
+  if (!btn || btn.dataset.index === undefined) return;
+  const idx = Number.parseInt(btn.dataset.index, 10);
+  if (Number.isInteger(idx) && idx !== state.chatMenuFocusIndex) {
+    state.chatMenuFocusIndex = idx;
+    syncChatMenuFocusVisuals();
+  }
 });
 
 elSearchInput.addEventListener('input', () => {
   state.searchQuery = elSearchInput.value;
-  syncHeaderAndCards();
+  syncListView();
 });
 
 elBtnRefresh.addEventListener('click', () => {
@@ -1898,6 +2087,310 @@ elBtnRefresh.addEventListener('click', () => {
 
 elBtnClear.addEventListener('click', () => {
   void handleClearFinished();
+});
+
+// Master-Detail View listeners
+elBtnBack.addEventListener('click', () => {
+  closeDetailView(true);
+});
+
+elDetailRefreshBtn.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  void pollTick(true);
+});
+
+elDetailInfoBtn.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  cache.infoOpen = !cache.infoOpen;
+  syncDetailView();
+});
+
+elDetailOpenReportBtn.addEventListener('click', async () => {
+  const workerId = state.selectedWorkerId;
+  if (!workerId) return;
+  const cache = getOrCreateCache(workerId);
+  const reportPath = cache.detail?.report_path;
+  if (!reportPath) return;
+
+  const uri = cache.detail?.report_uri || toFileUri(reportPath);
+  const opened = await openFileUriInAntigravity(uri);
+  if (opened) {
+    cache.reportHint = null;
+    const prev = elDetailOpenReportBtn.textContent;
+    elDetailOpenReportBtn.textContent = 'Opened';
+    window.setTimeout(() => {
+      if (elDetailOpenReportBtn.textContent === 'Opened') {
+        elDetailOpenReportBtn.textContent = prev || '.md';
+      }
+    }, 1400);
+  } else {
+    await copyText(reportPath);
+    cache.reportHint = `Host declined opening external fileView; report path copied: ${reportPath}`;
+  }
+  syncDetailViewIfActive(workerId);
+});
+
+elDetailStopBtn.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  void handleStopWorker(state.selectedWorkerId);
+});
+
+elDetailDeleteBtn.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  void handleDeleteWorker(state.selectedWorkerId);
+});
+
+elDetailMetaGrid.addEventListener('click', (event) => {
+  const btn = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-copy-text]');
+  if (btn?.dataset.copyText) {
+    void copyText(btn.dataset.copyText, btn);
+  }
+});
+
+elDetailPromptStrip.addEventListener('toggle', () => {
+  const stripWorkerId = elDetailPromptStrip.dataset.workerId;
+  if (pendingPromptSync && pendingPromptSync.open === elDetailPromptStrip.open) {
+    pendingPromptSync = null;
+    return;
+  }
+  pendingPromptSync = null;
+  if (!state.selectedWorkerId || stripWorkerId !== state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  cache.promptOpen = elDetailPromptStrip.open;
+});
+
+elDetailStepsStrip.addEventListener('toggle', () => {
+  const stripWorkerId = elDetailStepsStrip.dataset.workerId;
+  if (pendingStepsSync && pendingStepsSync.open === elDetailStepsStrip.open) {
+    pendingStepsSync = null;
+    return;
+  }
+  pendingStepsSync = null;
+  const workerId = state.selectedWorkerId;
+  if (!workerId || stripWorkerId !== workerId) return;
+  const cache = getOrCreateCache(workerId);
+  cache.stepsOpen = elDetailStepsStrip.open;
+  if (cache.stepsOpen) {
+    if (cache.logMode === 'raw') {
+      if (
+        shouldRefreshRawOnTabSwitch(
+          cache.rawLogs.length,
+          cache.rawLogsCursor,
+          cache.detail?.raw_logs_next_seq,
+        )
+      ) {
+        void fetchWorkerDetail(workerId, cache.rawLogs.length === 0);
+      }
+    }
+    const activeWorker = state.workers.find((w) => w.worker_id === workerId);
+    if (
+      (activeWorker?.status === 'running' || activeWorker?.status === 'failed') &&
+      cache.logsPinnedBottom
+    ) {
+      const activeBox = cache.logMode === 'activity' ? elDetailActivityBox : elDetailRawBox;
+      activeBox.scrollTop = activeBox.scrollHeight;
+      elDetailLogsJump.hidden = true;
+    }
+  }
+});
+
+const switchDetailLogTab = (mode: LogViewMode) => {
+  const workerId = state.selectedWorkerId;
+  if (!workerId) return;
+  const cache = getOrCreateCache(workerId);
+  if (cache.logMode !== mode) {
+    cache.logMode = mode;
+    syncDetailView();
+    if (
+      mode === 'raw' &&
+      shouldRefreshRawOnTabSwitch(
+        cache.rawLogs.length,
+        cache.rawLogsCursor,
+        cache.detail?.raw_logs_next_seq,
+      )
+    ) {
+      void fetchWorkerDetail(workerId, cache.rawLogs.length === 0);
+    }
+  }
+};
+
+elDetailTabActivity.addEventListener('click', () => switchDetailLogTab('activity'));
+elDetailTabRaw.addEventListener('click', () => switchDetailLogTab('raw'));
+
+elDetailCopyLogs.addEventListener('click', () => {
+  const workerId = state.selectedWorkerId;
+  if (!workerId) return;
+  const cache = getOrCreateCache(workerId);
+  const worker = state.workers.find((w) => w.worker_id === workerId);
+  const turnView = resolveDetailTurnView({
+    workerTurnCount: worker?.turn_count ?? 1,
+    workerPromptPreview: worker?.prompt_preview ?? '',
+    detail: cache.detail,
+  });
+  const latestEvents = filterActivityForTurn(
+    cache.activity,
+    turnView.latestTurnNum,
+    turnView.totalTurns,
+  );
+  const text =
+    cache.logMode === 'activity'
+      ? latestEvents
+          .map(
+            (ev) =>
+              `${ev.ts} [${ev.kind}:${ev.state}] ${ev.label}${ev.detail ? ` — ${ev.detail}` : ''}`,
+          )
+          .join('\n')
+      : cache.rawLogs.map((l) => `${l.ts} [${l.stream}] ${l.text}`).join('\n');
+  void copyText(text, elDetailCopyLogs);
+});
+
+const onDetailLogsScroll = (box: HTMLElement) => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  const near = isNearBottom(box);
+  cache.logsPinnedBottom = near;
+  if (near) {
+    elDetailLogsJump.hidden = true;
+  }
+};
+elDetailActivityBox.addEventListener('scroll', () => onDetailLogsScroll(elDetailActivityBox));
+elDetailRawBox.addEventListener('scroll', () => onDetailLogsScroll(elDetailRawBox));
+
+elDetailLogsJump.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  cache.logsPinnedBottom = true;
+  const activeBox = cache.logMode === 'activity' ? elDetailActivityBox : elDetailRawBox;
+  activeBox.scrollTop = activeBox.scrollHeight;
+  elDetailLogsJump.hidden = true;
+});
+
+elDetailRespPreview.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  if (cache.responseMode !== 'preview') {
+    cache.responseMode = 'preview';
+    cache.lastResponseSig = '';
+    syncDetailView();
+  }
+});
+
+elDetailRespRaw.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  if (cache.responseMode !== 'raw') {
+    cache.responseMode = 'raw';
+    cache.lastResponseSig = '';
+    syncDetailView();
+  }
+});
+
+elDetailCopyResp.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const worker = state.workers.find((w) => w.worker_id === state.selectedWorkerId);
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  const turnView = resolveDetailTurnView({
+    workerTurnCount: worker?.turn_count ?? 1,
+    workerPromptPreview: worker?.prompt_preview ?? '',
+    detail: cache.detail,
+  });
+  void copyText(turnView.responseText, elDetailCopyResp);
+});
+
+// Handle Markdown link clicks & per-turn Copy buttons inside Detail thread
+elDetailThread.addEventListener('click', (event) => {
+  const workerId = state.selectedWorkerId;
+  if (!workerId) return;
+
+  const copyTurnBtn = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-copy-turn]');
+  if (copyTurnBtn?.dataset.copyTurn) {
+    const turnNum = Number.parseInt(copyTurnBtn.dataset.copyTurn, 10);
+    const cache = getOrCreateCache(workerId);
+    const targetTurn = cache.detail?.turns.find((t) => t.turn === turnNum);
+    if (targetTurn) {
+      void copyText(targetTurn.response, copyTurnBtn);
+    }
+    return;
+  }
+
+  const link = (event.target as HTMLElement).closest<HTMLAnchorElement>('a[data-href]');
+  if (link?.dataset.href) {
+    event.preventDefault();
+    void handleLinkClick(link.dataset.href, workerId);
+  }
+});
+
+elDetailThread.addEventListener('scroll', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  const near = isNearBottom(elDetailThread);
+  cache.threadPinnedBottom = near;
+  if (near) {
+    elDetailThreadJump.hidden = true;
+  }
+});
+
+elDetailThreadJump.addEventListener('click', () => {
+  if (!state.selectedWorkerId) return;
+  const cache = getOrCreateCache(state.selectedWorkerId);
+  cache.threadPinnedBottom = true;
+  elDetailThread.scrollTop = elDetailThread.scrollHeight;
+  elDetailThreadJump.hidden = true;
+});
+
+elDetailFollowupInput.addEventListener('input', () => {
+  autoResizeFollowupInput();
+  if (state.selectedWorkerId) {
+    getOrCreateCache(state.selectedWorkerId).followupDraft = elDetailFollowupInput.value;
+  }
+});
+
+elDetailFollowupInput.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+    event.preventDefault();
+    void handleSendFollowup();
+  }
+});
+
+elDetailFollowupSend.addEventListener('click', () => {
+  void handleSendFollowup();
+});
+
+// Global dismiss & keyboard shortcuts
+document.addEventListener('pointerdown', (event) => {
+  if (state.chatMenuOpen && !elChatDropdown.contains(event.target as Node)) {
+    setChatMenuOpen(false);
+  }
+});
+
+document.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  if (state.chatMenuOpen) {
+    event.preventDefault();
+    setChatMenuOpen(false, true);
+    return;
+  }
+  if (state.selectedWorkerId) {
+    const cache = getOrCreateCache(state.selectedWorkerId);
+    if (cache.infoOpen) {
+      event.preventDefault();
+      cache.infoOpen = false;
+      syncDetailView();
+      elDetailInfoBtn.focus();
+      return;
+    }
+    if (document.activeElement !== elDetailFollowupInput) {
+      event.preventDefault();
+      closeDetailView(true);
+    }
+  }
+});
+
+window.addEventListener('blur', () => {
+  if (state.chatMenuOpen) {
+    setChatMenuOpen(false);
+  }
 });
 
 document.addEventListener('visibilitychange', () => {
@@ -1917,8 +2410,8 @@ window.addEventListener('focus', () => {
 app.ontoolresult = (result) => {
   const payload = result.structuredContent as SnapshotPayload | undefined;
   ingestSnapshot(payload);
-  if (state.expandedId) {
-    void fetchWorkerDetail(state.expandedId);
+  if (state.selectedWorkerId) {
+    void fetchWorkerDetail(state.selectedWorkerId);
   }
 };
 
@@ -1927,12 +2420,11 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init(): Promise<void> {
-  syncHeaderAndCards();
+  syncListView();
   try {
     await app.connect();
     state.connected = true;
     applyThemeContext(app.getHostContext());
-    // Start polling schedule immediately so a transient initial poll failure still auto-recovers.
     syncPollingState();
     if (!state.receivedInitialSnapshot) {
       await pollTick();

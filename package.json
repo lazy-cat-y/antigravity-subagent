@@ -1,6 +1,6 @@
 {
   "name": "subagent-hub",
-  "version": "0.6.1",
+  "version": "0.7.1",
   "private": true,
   "description": "Cross-platform (Windows 11 + macOS) Antigravity Plugin + MCP App for dispatching and monitoring external agy subagents in the right-hand aux_pane.",
   "type": "module",

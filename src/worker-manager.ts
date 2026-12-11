@@ -520,12 +520,8 @@ export class WorkerManager {
         : rec.error ?? null;
 
       const logs = new BoundedLogBuffer(this.logCapacity);
-      if (Array.isArray(rec.recent_logs)) {
-        for (const entry of rec.recent_logs) {
-          if (entry && typeof entry.text === 'string') {
-            logs.push(entry.stream ?? 'system', entry.text, entry.ts ?? rec.started_at);
-          }
-        }
+      if (Array.isArray(rec.recent_logs) && rec.recent_logs.length > 0) {
+        logs.seedHistorical(rec.recent_logs);
       }
       if (markInterrupted) {
         const msg = cleanedOrphanPid
@@ -668,7 +664,26 @@ export class WorkerManager {
         if (Array.isArray(disk.turns) && disk.turns.length > 0) {
           worker.turns = disk.turns.map((t) => ({ ...t }));
         }
+
+        // Sync full persisted Activity timeline & Raw Logs from the owning window (NEW-P2-3).
+        if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          syncedParser.state.effectiveModel = disk.model ?? prevState.effectiveModel;
+          syncedParser.state.effectivePermissionMode = prevState.effectivePermissionMode;
+          syncedParser.state.conversationId = disk.conversation_id ?? prevState.conversationId;
+          worker.parser = syncedParser;
+        }
+        if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+        }
+
         worker.parser.state.conversationId = disk.conversation_id ?? worker.parser.state.conversationId;
+        worker.parser.state.effectiveModel = disk.model ?? worker.parser.state.effectiveModel;
+        worker.parser.state.numTurns = disk.step_count ?? worker.parser.state.numTurns;
         worker.parser.state.finalResponse = disk.final_response ?? '';
         worker.parser.state.usage = disk.usage ? { ...disk.usage } : null;
         worker.parser.state.currentAction = disk.current_action || 'Completed';
@@ -689,6 +704,19 @@ export class WorkerManager {
         if (typeof disk.pid === 'number' && disk.pid > 0 && this.isOrphanSubagentProcess(disk.pid)) {
           await this.terminateOrphanPid(disk.pid).catch(() => {});
         }
+        if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          syncedParser.state.conversationId = disk.conversation_id ?? prevState.conversationId;
+          syncedParser.state.effectiveModel = disk.model ?? prevState.effectiveModel;
+          worker.parser = syncedParser;
+        }
+        if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+        }
         const nowIso = new Date(now).toISOString();
         worker.status = 'stopped';
         worker.pid = null;
@@ -702,6 +730,34 @@ export class WorkerManager {
         reconciledDeadOwner = true;
         changed = true;
         continue;
+      }
+
+      if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+        const diskMaxActSeq = disk.recent_activity.reduce(
+          (max, evt) => (typeof evt?.seq === 'number' && evt.seq > max ? evt.seq : max),
+          0,
+        );
+        if (diskMaxActSeq >= worker.parser.activityNextSeq) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          Object.assign(syncedParser.state, prevState);
+          worker.parser = syncedParser;
+          changed = true;
+        }
+      }
+
+      if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+        const diskMaxLogSeq = disk.recent_logs.reduce(
+          (max, entry) => (typeof entry?.seq === 'number' && entry.seq > max ? entry.seq : max),
+          0,
+        );
+        if (diskMaxLogSeq > worker.logs.latestSeq) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+          changed = true;
+        }
       }
 
       if (disk.current_action && disk.current_action !== worker.parser.state.currentAction) {

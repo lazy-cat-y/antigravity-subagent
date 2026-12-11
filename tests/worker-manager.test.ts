@@ -1236,6 +1236,28 @@ test('v0.6.1 regressions: P1-1 invalid filter rejection, P1-2 multi-workspace is
         assert.deepEqual(waitRes.completed_ids, [remoteW.worker_id]);
         assert.deepEqual(waitRes.running_ids, []);
         assert.ok(elapsed >= 120, `Expected real wait until sibling finished, woke early in ${elapsed}ms`);
+
+        // NEW-P2-3: reconciled remote worker also synced terminal recent_activity & recent_logs from disk
+        const reconciledDetail = await watcherMgr.getSubagentResult({
+          worker_id: remoteW.worker_id,
+          include_activity: true,
+          include_raw_logs: true,
+        });
+        assert.equal(reconciledDetail.status, 'stopped');
+        assert.ok(
+          (reconciledDetail.activity?.length ?? 0) > 0,
+          'Expected watcher window to sync recent_activity when sibling worker terminates',
+        );
+        assert.ok(
+          reconciledDetail.activity?.some((e) => e.label.includes('Stopping process tree')),
+          'Expected terminal Stopping activity event to be synced from sibling window',
+        );
+        assert.ok(
+          reconciledDetail.raw_logs?.some((l) =>
+            l.text.includes('Stop requested; terminating worker process tree'),
+          ),
+          'Expected terminal raw log line to be synced from sibling window',
+        );
       } finally {
         clearTimeout(stopTimer);
       }

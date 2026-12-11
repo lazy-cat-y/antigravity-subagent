@@ -41,7 +41,10 @@ export interface RenderMarkdownOptions {
 function applyInlineFormatting(input: string): string {
   let out = input;
   out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-  out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+  out = out.replace(
+    /(?<![\w/\\])__([^_\s][^_\n]*?[^_\s]|[^_\s])__(?!(?:[\w/\\]|\.\w))/g,
+    '<strong>$1</strong>',
+  );
   out = out.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
   out = out.replace(/~~([^~]+)~~/g, '<del>$1</del>');
   return out;

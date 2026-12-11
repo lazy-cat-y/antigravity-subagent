@@ -18,7 +18,7 @@ import {
 } from './worker-manager.js';
 
 export const PANEL_RESOURCE_URI = 'ui://subagent-hub/panel.html';
-export const SERVER_VERSION = '0.6.1';
+export const SERVER_VERSION = '0.7.1';
 
 function escapeHtmlText(raw: string): string {
   return raw

@@ -30381,6 +30381,33 @@ var BoundedLogBuffer = class {
     this.entries.push(entry);
     return entry;
   }
+  /**
+   * Restores persisted log entries while preserving valid monotonic sequence numbers
+   * so cross-window reconciliation and incremental UI cursors stay aligned.
+   */
+  seedHistorical(entries) {
+    const trimmed = entries.slice(-this.capacity);
+    for (const raw of trimmed) {
+      if (!raw || typeof raw.text !== "string") {
+        continue;
+      }
+      const redacted = redactSecrets(raw.text);
+      const normalized = redacted.length > MAX_SINGLE_LOG_LINE_CHARS ? `${redacted.slice(0, MAX_SINGLE_LOG_LINE_CHARS - 1)}\u2026` : redacted;
+      const validSeq = typeof raw.seq === "number" && Number.isInteger(raw.seq) && raw.seq >= this.nextSeq;
+      const seq = validSeq ? raw.seq : this.nextSeq;
+      this.nextSeq = seq + 1;
+      if (this.entries.length >= this.capacity) {
+        this.entries.shift();
+        this.dropped += 1;
+      }
+      this.entries.push({
+        seq,
+        ts: typeof raw.ts === "string" && raw.ts ? raw.ts : (/* @__PURE__ */ new Date()).toISOString(),
+        stream: raw.stream ?? "system",
+        text: normalized
+      });
+    }
+  }
   get size() {
     return this.entries.length;
   }
@@ -30404,10 +30431,18 @@ var BoundedLogBuffer = class {
       return { entries: this.entries.slice(), gap: 0 };
     }
     const firstSeq = this.entries[0].seq;
+    const lastSeq = this.entries[this.entries.length - 1].seq;
     const gap = afterSeq < firstSeq - 1 ? firstSeq - 1 - afterSeq : 0;
-    const startIdx = Math.max(0, afterSeq - firstSeq + 1);
+    const isContiguous = lastSeq - firstSeq === this.entries.length - 1;
+    if (isContiguous) {
+      const startIdx = Math.max(0, afterSeq - firstSeq + 1);
+      return {
+        entries: startIdx >= this.entries.length ? [] : this.entries.slice(startIdx),
+        gap
+      };
+    }
     return {
-      entries: startIdx >= this.entries.length ? [] : this.entries.slice(startIdx),
+      entries: this.entries.filter((e) => e.seq > afterSeq),
       gap
     };
   }
@@ -31564,12 +31599,8 @@ var WorkerManager = class {
       parser.state.resultStatus = rec.status === "completed" ? "SUCCESS" : rec.status === "failed" ? "ERROR" : null;
       parser.state.resultError = markInterrupted ? "MCP server restarted while worker was running" : rec.error ?? null;
       const logs = new BoundedLogBuffer(this.logCapacity);
-      if (Array.isArray(rec.recent_logs)) {
-        for (const entry of rec.recent_logs) {
-          if (entry && typeof entry.text === "string") {
-            logs.push(entry.stream ?? "system", entry.text, entry.ts ?? rec.started_at);
-          }
-        }
+      if (Array.isArray(rec.recent_logs) && rec.recent_logs.length > 0) {
+        logs.seedHistorical(rec.recent_logs);
       }
       if (markInterrupted) {
         const msg = cleanedOrphanPid ? `Cleaned up surviving orphan process tree (pid=${cleanedOrphanPid}) from prior MCP server run; marked stopped.` : "Worker was running before MCP server restarted; marked stopped. Use continue_subagent to resume if conversation_id is present.";
@@ -31686,7 +31717,23 @@ var WorkerManager = class {
         if (Array.isArray(disk.turns) && disk.turns.length > 0) {
           worker.turns = disk.turns.map((t) => ({ ...t }));
         }
+        if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          syncedParser.state.effectiveModel = disk.model ?? prevState.effectiveModel;
+          syncedParser.state.effectivePermissionMode = prevState.effectivePermissionMode;
+          syncedParser.state.conversationId = disk.conversation_id ?? prevState.conversationId;
+          worker.parser = syncedParser;
+        }
+        if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+        }
         worker.parser.state.conversationId = disk.conversation_id ?? worker.parser.state.conversationId;
+        worker.parser.state.effectiveModel = disk.model ?? worker.parser.state.effectiveModel;
+        worker.parser.state.numTurns = disk.step_count ?? worker.parser.state.numTurns;
         worker.parser.state.finalResponse = disk.final_response ?? "";
         worker.parser.state.usage = disk.usage ? { ...disk.usage } : null;
         worker.parser.state.currentAction = disk.current_action || "Completed";
@@ -31702,6 +31749,19 @@ var WorkerManager = class {
           await this.terminateOrphanPid(disk.pid).catch(() => {
           });
         }
+        if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          syncedParser.state.conversationId = disk.conversation_id ?? prevState.conversationId;
+          syncedParser.state.effectiveModel = disk.model ?? prevState.effectiveModel;
+          worker.parser = syncedParser;
+        }
+        if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+        }
         const nowIso = new Date(now).toISOString();
         worker.status = "stopped";
         worker.pid = null;
@@ -31715,6 +31775,32 @@ var WorkerManager = class {
         reconciledDeadOwner = true;
         changed = true;
         continue;
+      }
+      if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
+        const diskMaxActSeq = disk.recent_activity.reduce(
+          (max, evt) => typeof evt?.seq === "number" && evt.seq > max ? evt.seq : max,
+          0
+        );
+        if (diskMaxActSeq >= worker.parser.activityNextSeq) {
+          const prevState = worker.parser.state;
+          const syncedParser = new AgyStreamParser(1, worker.turnCount);
+          syncedParser.seedHistoricalActivity(disk.recent_activity);
+          Object.assign(syncedParser.state, prevState);
+          worker.parser = syncedParser;
+          changed = true;
+        }
+      }
+      if (Array.isArray(disk.recent_logs) && disk.recent_logs.length > 0) {
+        const diskMaxLogSeq = disk.recent_logs.reduce(
+          (max, entry) => typeof entry?.seq === "number" && entry.seq > max ? entry.seq : max,
+          0
+        );
+        if (diskMaxLogSeq > worker.logs.latestSeq) {
+          const syncedLogs = new BoundedLogBuffer(this.logCapacity);
+          syncedLogs.seedHistorical(disk.recent_logs);
+          worker.logs = syncedLogs;
+          changed = true;
+        }
       }
       if (disk.current_action && disk.current_action !== worker.parser.state.currentAction) {
         worker.parser.state.currentAction = disk.current_action;
@@ -32994,7 +33080,7 @@ var WorkerManager = class {
 
 // src/mcp-server.ts
 var PANEL_RESOURCE_URI = "ui://subagent-hub/panel.html";
-var SERVER_VERSION = "0.6.1";
+var SERVER_VERSION = "0.7.1";
 function escapeHtmlText(raw) {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }

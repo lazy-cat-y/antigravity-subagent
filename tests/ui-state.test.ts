@@ -2,8 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ActivityEvent, LogEntry } from '../src/types.js';
 import {
+  buildChatMenuOptions,
   computeNextChatSelection,
+  computeStepsAutoOpen,
+  computeStepsSummaryLabel,
   didCursorReset,
+  filterActivityForTurn,
   formatChatDisplayLabel,
   groupActivityEvents,
   isFileUriAllowedForWorker,
@@ -12,7 +16,10 @@ import {
   mergeIncrementalRawLogs,
   normalizeUiCwdKey,
   parseChatSelection,
+  resolveDetailTurnView,
   shouldRefreshRawOnTabSwitch,
+  shouldResetTurnDisclosure,
+  summarizeTurnPrompt,
   toFileUri,
 } from '../ui/state.js';
 
@@ -220,4 +227,208 @@ test('groupActivityEvents collapses ONLY consecutive read_file runs (>=2) while 
   // Single read_file stays an individual event row
   assert.equal(grouped[4]?.type, 'event');
   assert.equal(grouped[5]?.type, 'event'); // result
+});
+
+test('buildChatMenuOptions orders Current chat and All chats first, groups other chats and workspaces, deduplicates Windows cwd casing, and creates temporary fallback only when needed', () => {
+  const cwdCounts = new Map<string, number>([
+    [normalizeUiCwdKey('C:\\Users\\Alice\\RepoA'), 3],
+    [normalizeUiCwdKey('/Users/alice/mcps'), 2],
+  ]);
+
+  const res = buildChatMenuOptions({
+    chats: [
+      {
+        chat_id: '9ad71c88b3fd',
+        chat_name: 'Subagent Hub Plugin Development',
+        cwd: '/Users/alice/mcps',
+        worker_count: 2,
+        running_count: 1,
+        is_active: true,
+        updated_at: '2026-12-11T10:00:00Z',
+      },
+      {
+        chat_id: 'aaaa11112222',
+        chat_name: 'Auth Refactor',
+        cwd: 'C:\\Users\\Alice\\RepoA',
+        worker_count: 3,
+        running_count: 0,
+        is_active: false,
+        updated_at: '2026-12-10T10:00:00Z',
+      },
+    ],
+    cwds: ['C:\\Users\\Alice\\RepoA', '/Users/alice/mcps'],
+    totalWorkers: 5,
+    cwdWorkerCounts: cwdCounts,
+    activeChatId: '9ad71c88b3fd',
+    // Windows different casing should resolve cleanly to canonical workspace entry without adding a temp option
+    selectedValue: 'cwd:c:/users/alice/repoa/',
+  });
+
+  assert.equal(res.resolvedValue, 'cwd:C:\\Users\\Alice\\RepoA');
+  assert.equal(res.options.some((o) => o.isTemp), false);
+  assert.deepEqual(
+    res.options.map((o) => ({ group: o.group, value: o.value, active: o.isActiveChat, count: o.count })),
+    [
+      { group: 'primary', value: 'chat:9ad71c88b3fd', active: true, count: 2 },
+      { group: 'primary', value: '', active: false, count: 5 },
+      { group: 'chats', value: 'chat:aaaa11112222', active: false, count: 3 },
+      { group: 'workspaces', value: 'cwd:C:\\Users\\Alice\\RepoA', active: false, count: 3 },
+      { group: 'workspaces', value: 'cwd:/Users/alice/mcps', active: false, count: 2 },
+    ],
+  );
+
+  // Unknown preset chat gets a clean temporary option until workers or registry populate it
+  const tempRes = buildChatMenuOptions({
+    chats: [],
+    cwds: [],
+    totalWorkers: 0,
+    activeChatId: 'deadbeef1234',
+    selectedValue: 'chat:deadbeef1234',
+  });
+  assert.equal(tempRes.options[0]?.isTemp, true);
+  assert.equal(tempRes.options[0]?.isActiveChat, true);
+  assert.equal(tempRes.options[0]?.label, 'Chat deadbeef');
+});
+
+test('v0.7.0 Detail View helpers: filterActivityForTurn, summarizeTurnPrompt, computeStepsSummaryLabel, and computeStepsAutoOpen', () => {
+  const ts = '2026-12-11T10:00:00Z';
+  const events: ActivityEvent[] = [
+    { seq: 1, ts, kind: 'tool', state: 'done', label: 'read_file', detail: '/repo/a.ts', turn: 1 },
+    { seq: 2, ts, kind: 'tool', state: 'done', label: 'grep_search', detail: 'foo', turn: 2 },
+    { seq: 3, ts, kind: 'tool', state: 'active', label: 'read_file', detail: '/repo/b.ts', turn: 2 },
+  ];
+
+  // Single-turn worker keeps all events; multi-turn filters strictly by turn number
+  assert.equal(filterActivityForTurn(events, 1, 1).length, 3);
+  assert.equal(filterActivityForTurn(events, 1, 2).length, 1);
+  assert.equal(filterActivityForTurn(events, 2, 2).length, 2);
+
+  // summarizeTurnPrompt strips markdown headings and collapses lines cleanly
+  assert.equal(
+    summarizeTurnPrompt('\n## Audit Request\nCheck auth flow carefully\n', 40),
+    'Audit Request',
+  );
+  const longSummary = summarizeTurnPrompt('Review every single file under src/ and ui/ for XSS and race conditions', 24);
+  assert.ok(longSummary.length <= 24 && longSummary.endsWith('…'));
+  assert.equal(summarizeTurnPrompt('   '), '(empty prompt)');
+
+  // computeStepsSummaryLabel produces concise live-flushing & terminal labels
+  assert.deepEqual(
+    computeStepsSummaryLabel({
+      status: 'running',
+      logicalStepCount: 8,
+      currentAction: 'Running read_file: ui/main.ts',
+      elapsedLabel: '00:42',
+    }),
+    { primary: '8 steps', secondary: 'Running read_file: ui/main.ts' },
+  );
+  assert.deepEqual(
+    computeStepsSummaryLabel({
+      status: 'completed',
+      logicalStepCount: 14,
+      currentAction: 'Completed (647.7s)',
+      elapsedLabel: '10:56',
+    }),
+    { primary: '14 steps', secondary: '10:56' },
+  );
+
+  // computeStepsAutoOpen state machine:
+  // 1. Running starts collapsed (live shimmering bar, user can expand anytime)
+  assert.equal(
+    computeStepsAutoOpen({ status: 'running', prevStatus: null, currentlyOpen: false, initialized: false }),
+    false,
+  );
+  // 2. User manually expands while running -> stays expanded across live polls
+  assert.equal(
+    computeStepsAutoOpen({ status: 'running', prevStatus: 'running', currentlyOpen: true, initialized: true }),
+    true,
+  );
+  // 3. Running -> Completed auto-collapses cleanly so Markdown response takes center stage
+  assert.equal(
+    computeStepsAutoOpen({ status: 'completed', prevStatus: 'running', currentlyOpen: true, initialized: true }),
+    false,
+  );
+  // 4. User manually expands after completion -> stays expanded across idle polls
+  assert.equal(
+    computeStepsAutoOpen({ status: 'completed', prevStatus: 'completed', currentlyOpen: true, initialized: true }),
+    true,
+  );
+  // 5. Failed (initial or transition) auto-opens immediately
+  assert.equal(
+    computeStepsAutoOpen({ status: 'failed', prevStatus: null, currentlyOpen: false, initialized: false }),
+    true,
+  );
+  assert.equal(
+    computeStepsAutoOpen({ status: 'failed', prevStatus: 'running', currentlyOpen: false, initialized: true }),
+    true,
+  );
+});
+
+test('v0.7.1 NEW-P1-1: resolveDetailTurnView & shouldResetTurnDisclosure prevent stale Turn 1 Streaming pill when external continue_subagent starts Turn 2', () => {
+  assert.equal(shouldResetTurnDisclosure(0, 1), false);
+  assert.equal(shouldResetTurnDisclosure(1, 1), false);
+  assert.equal(shouldResetTurnDisclosure(1, 2), true);
+
+  const turn1 = {
+    turn: 1,
+    prompt: 'Audit v0.6.0',
+    response: 'Found 5 P1 issues in Turn 1.',
+    model: 'gemini-4-carbon-high',
+    effort: null,
+    permission_mode: 'read-only' as const,
+    status: 'failed' as const,
+    exit_code: 1,
+    signal: null,
+    started_at: '2026-12-11T10:00:00Z',
+    finished_at: '2026-12-11T10:01:00Z',
+    elapsed_ms: 60000,
+    error: 'boom',
+    denied_actions: [],
+    usage: null,
+  };
+
+  // External continue_subagent bumped worker.turn_count -> 2, while cached detail is still on turn_count 1
+  const behind = resolveDetailTurnView({
+    workerTurnCount: 2,
+    workerPromptPreview: 'Re-audit v0.7.0 fixes',
+    detail: {
+      turn_count: 1,
+      turns: [turn1],
+      final_response: turn1.response,
+    },
+  });
+  assert.equal(behind.detailBehindTurn, true);
+  assert.equal(behind.totalTurns, 2);
+  assert.equal(behind.priorTurns.length, 1);
+  assert.equal(behind.priorTurns[0]?.turn, 1);
+  assert.equal(behind.latestTurn, null);
+  assert.equal(behind.latestTurnNum, 2);
+  assert.equal(behind.latestPrompt, 'Re-audit v0.7.0 fixes');
+  assert.equal(behind.responseText, '');
+
+  // Once get_subagent_result returns Turn 2 detail, Turn 1 stays collapsed in priorTurns and Turn 2 is active
+  const turn2 = {
+    ...turn1,
+    turn: 2,
+    prompt: 'Re-audit v0.7.0 fixes (full prompt)',
+    response: 'Turn 2 live stream...',
+    status: 'running' as const,
+    exit_code: null,
+    finished_at: null,
+    error: null,
+  };
+  const synced = resolveDetailTurnView({
+    workerTurnCount: 2,
+    workerPromptPreview: 'Re-audit v0.7.0 fixes',
+    detail: {
+      turn_count: 2,
+      turns: [turn1, turn2],
+      final_response: 'Turn 2 live stream...',
+    },
+  });
+  assert.equal(synced.detailBehindTurn, false);
+  assert.equal(synced.priorTurns.length, 1);
+  assert.equal(synced.latestTurn?.turn, 2);
+  assert.equal(synced.latestPrompt, 'Re-audit v0.7.0 fixes (full prompt)');
+  assert.equal(synced.responseText, 'Turn 2 live stream...');
 });
