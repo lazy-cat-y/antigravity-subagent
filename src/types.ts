@@ -4,6 +4,16 @@ export type EffortLevel = 'none' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 export type WorkerStatus = 'running' | 'completed' | 'failed' | 'stopped';
 
+export type WorkerPhase =
+  | 'starting'
+  | 'thinking'
+  | 'tool'
+  | 'responding'
+  | 'stopping'
+  | 'completed'
+  | 'failed'
+  | 'stopped';
+
 export type LogStream = 'stdout' | 'stderr' | 'system';
 
 export interface LogEntry {
@@ -119,6 +129,11 @@ export interface WorkerSummary {
   permission_mode: PermissionMode;
   cwd: string;
   status: WorkerStatus;
+  phase: WorkerPhase;
+  phase_started_at: string;
+  live_step_count: number;
+  response_chars: number;
+  last_tool_summary: string | null;
   started_at: string;
   finished_at: string | null;
   elapsed_ms: number;

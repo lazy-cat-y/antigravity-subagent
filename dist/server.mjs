@@ -30490,7 +30490,9 @@ function sanitizeRecordForDisk(rec) {
   const { scope: _legacyScope, ...rest } = rec;
   return {
     ...rest,
+    name: redactSecrets(rec.name),
     chat_name: rec.chat_name ? redactSecrets(rec.chat_name) : null,
+    last_tool_summary: rec.last_tool_summary ? redactSecrets(rec.last_tool_summary) : null,
     updated_at: rec.updated_at || (/* @__PURE__ */ new Date()).toISOString(),
     current_action: redactSecrets(rec.current_action),
     prompt_preview: rec.prompt_preview ? redactSecrets(rec.prompt_preview) : void 0,
@@ -30839,31 +30841,56 @@ var LineSplitter = class {
   }
 };
 var AgyStreamParser = class {
-  state = {
-    conversationId: null,
-    effectiveModel: null,
-    effectivePermissionMode: null,
-    currentAction: "Starting agy process\u2026",
-    streamedResponse: "",
-    finalResponse: null,
-    resultStatus: null,
-    resultError: null,
-    usage: null,
-    numTurns: null,
-    deniedActions: [],
-    lastStderrLine: null
-  };
+  state;
   activityLog = [];
+  activeToolSteps = /* @__PURE__ */ new Set();
+  currentTurnStepKeys = /* @__PURE__ */ new Set();
   nextActivitySeq = 1;
   turn;
   activeResponseStepIndex = null;
   responseCharsInCurrentStep = 0;
-  constructor(initialActivitySeq = 1, turn = 1) {
+  constructor(initialActivitySeq = 1, turn = 1, startedAtIso = (/* @__PURE__ */ new Date()).toISOString()) {
     this.nextActivitySeq = Math.max(1, initialActivitySeq);
     this.turn = Math.max(1, turn);
+    this.state = {
+      conversationId: null,
+      effectiveModel: null,
+      effectivePermissionMode: null,
+      phase: "starting",
+      phaseStartedAt: startedAtIso,
+      lastToolSummary: null,
+      currentAction: "Starting agy process\u2026",
+      streamedResponse: "",
+      finalResponse: null,
+      resultStatus: null,
+      resultError: null,
+      usage: null,
+      numTurns: null,
+      deniedActions: [],
+      lastStderrLine: null
+    };
   }
   get activityNextSeq() {
     return this.nextActivitySeq;
+  }
+  get liveStepCount() {
+    return this.currentTurnStepKeys.size;
+  }
+  setPhase(nextPhase, ts) {
+    if (this.state.phase === nextPhase) {
+      return false;
+    }
+    this.state.phase = nextPhase;
+    this.state.phaseStartedAt = ts;
+    return true;
+  }
+  trackCurrentTurnStep(evt) {
+    if ((evt.turn ?? 1) !== this.turn) {
+      return;
+    }
+    const canDedupe = evt.step_index !== void 0 && (evt.kind === "tool" || evt.kind === "subagent" || evt.kind === "response");
+    const key = canDedupe ? `${evt.kind}:${evt.step_index}` : `seq:${evt.seq}`;
+    this.currentTurnStepKeys.add(key);
   }
   /**
    * Restores historical activity events verbatim (preserving original `seq`, `turn`,
@@ -30914,6 +30941,7 @@ var AgyStreamParser = class {
     return evt;
   }
   appendActivity(evt) {
+    this.trackCurrentTurnStep(evt);
     if (this.activityLog.length >= MAX_ACTIVITY_EVENTS) {
       this.activityLog.shift();
     }
@@ -30989,6 +31017,9 @@ var AgyStreamParser = class {
     const action = truncateAction(`Initialized (${modelPart} \xB7 ${permPart})`);
     this.state.currentAction = action;
     update.currentAction = action;
+    if (this.setPhase("thinking", ts)) {
+      update.phaseChanged = true;
+    }
     update.rawLogText = JSON.stringify({
       event: "init",
       conversation_id: this.state.conversationId,
@@ -31022,6 +31053,9 @@ var AgyStreamParser = class {
     let action = "";
     if (stepType === "user_input") {
       action = "Prompt received; waiting for model\u2026";
+      if (this.setPhase("thinking", ts)) {
+        update.phaseChanged = true;
+      }
       update.activityEvent = this.pushExternalActivity(
         "system",
         "done",
@@ -31033,6 +31067,8 @@ var AgyStreamParser = class {
       const toolInfo = step.tool_info && typeof step.tool_info === "object" ? step.tool_info : null;
       const toolName = typeof step.tool_name === "string" && step.tool_name || typeof toolInfo?.name === "string" && toolInfo.name || "tool";
       const hint = extractToolTargetHint(toolInfo?.parameters);
+      const toolKey = `tool:${stepIndex ?? "anon"}`;
+      const toolBrief = truncateAction(hint ? `${toolName}: ${hint}` : toolName, 90);
       let actState = "active";
       let actDetail = hint || void 0;
       if (state === "ERROR") {
@@ -31041,12 +31077,27 @@ var AgyStreamParser = class {
         const errMsg = typeof errObj?.message === "string" ? firstNonEmptyLine(errObj.message) : "tool error";
         action = `Tool error (${toolName}): ${errMsg}`;
         actDetail = truncateAction(errMsg, 160);
+        this.activeToolSteps.delete(toolKey);
+        this.state.lastToolSummary = truncateAction(`${toolName} (error)`, 90);
+        if (this.activeToolSteps.size === 0 && this.setPhase("thinking", ts)) {
+          update.phaseChanged = true;
+        }
       } else if (state === "DONE") {
         actState = "done";
         action = hint ? `Finished ${toolName}: ${hint}` : `Finished ${toolName}`;
+        this.activeToolSteps.delete(toolKey);
+        this.state.lastToolSummary = toolBrief;
+        if (this.activeToolSteps.size === 0 && this.setPhase("thinking", ts)) {
+          update.phaseChanged = true;
+        }
       } else {
         actState = "active";
         action = hint ? `Running ${toolName}: ${hint}` : `Running ${toolName}`;
+        this.activeToolSteps.add(toolKey);
+        this.state.lastToolSummary = toolBrief;
+        if (this.setPhase("tool", ts)) {
+          update.phaseChanged = true;
+        }
       }
       const evt = {
         seq: this.nextActivitySeq++,
@@ -31069,12 +31120,28 @@ var AgyStreamParser = class {
         typeof firstSub?.role === "string" && firstSub.role || typeof firstSub?.type_name === "string" && firstSub.type_name || typeof step.tool_name === "string" && step.tool_name || "subagent",
         80
       );
-      action = state === "DONE" ? `Subagent done: ${label}` : `Running subagent: ${label}`;
+      const subKey = `subagent:${stepIndex ?? "anon"}`;
+      const subBrief = truncateAction(`subagent: ${label}`, 90);
+      const actState = state === "ERROR" ? "error" : state === "DONE" ? "done" : "active";
+      action = state === "ERROR" ? `Subagent error: ${label}` : state === "DONE" ? `Subagent done: ${label}` : `Running subagent: ${label}`;
+      if (state === "DONE" || state === "ERROR") {
+        this.activeToolSteps.delete(subKey);
+        this.state.lastToolSummary = state === "ERROR" ? truncateAction(`subagent: ${label} (error)`, 90) : subBrief;
+        if (this.activeToolSteps.size === 0 && this.setPhase("thinking", ts)) {
+          update.phaseChanged = true;
+        }
+      } else {
+        this.activeToolSteps.add(subKey);
+        this.state.lastToolSummary = subBrief;
+        if (this.setPhase("tool", ts)) {
+          update.phaseChanged = true;
+        }
+      }
       const evt = {
         seq: this.nextActivitySeq++,
         ts,
         kind: "subagent",
-        state: state === "DONE" ? "done" : "active",
+        state: actState,
         label,
         turn: this.turn,
         step_index: stepIndex,
@@ -31104,6 +31171,9 @@ var AgyStreamParser = class {
         const snippet = truncateAction(tail, MAX_CURRENT_ACTION_LENGTH - 12);
         action = snippet ? `Responding: ${snippet}` : "Generating response\u2026";
         if (state !== "DONE") {
+          if (this.setPhase("responding", ts)) {
+            update.phaseChanged = true;
+          }
           update.rawLogText = null;
           if (hadNotStartedThisStep) {
             const evt = {
@@ -31119,6 +31189,10 @@ var AgyStreamParser = class {
             update.activityEvent = evt;
           }
         } else {
+          const nextPhase = this.activeToolSteps.size > 0 ? "tool" : "thinking";
+          if (this.setPhase(nextPhase, ts)) {
+            update.phaseChanged = true;
+          }
           update.rawLogText = JSON.stringify({
             event: "step_update",
             step_index: stepIndex,
@@ -31142,6 +31216,10 @@ var AgyStreamParser = class {
           update.activityEvent = evt;
         }
       } else if (state === "DONE") {
+        const nextPhase = this.activeToolSteps.size > 0 ? "tool" : "thinking";
+        if (this.setPhase(nextPhase, ts)) {
+          update.phaseChanged = true;
+        }
         action = this.state.streamedResponse.trim() ? "Drafted response segment" : "Evaluating next action\u2026";
         update.rawLogText = JSON.stringify({
           event: "step_update",
@@ -31166,6 +31244,9 @@ var AgyStreamParser = class {
           update.activityEvent = evt;
         }
       } else {
+        if (this.activeToolSteps.size === 0 && this.setPhase("thinking", ts)) {
+          update.phaseChanged = true;
+        }
         action = "Thinking / generating response\u2026";
         update.rawLogText = null;
       }
@@ -31195,6 +31276,10 @@ var AgyStreamParser = class {
     }
     const status = typeof res.status === "string" ? res.status : "UNKNOWN";
     this.state.resultStatus = status;
+    this.activeToolSteps.clear();
+    if (this.setPhase(status === "SUCCESS" ? "completed" : "failed", ts)) {
+      update.phaseChanged = true;
+    }
     if (typeof res.response === "string") {
       const capped = res.response.length > MAX_STREAMED_RESPONSE_CHARS ? `${res.response.slice(0, MAX_STREAMED_RESPONSE_CHARS)}
 \u2026[truncated]` : res.response;
@@ -31288,6 +31373,7 @@ var DEFAULT_MAX_CONCURRENT_WORKERS = 6;
 var MAX_MEMORY_WORKERS = MAX_PERSISTED_WORKERS;
 var DEFAULT_TURN_TIMEOUT_SECONDS = 900;
 var MAX_TURN_TIMEOUT_SECONDS = 3600;
+var PHASE_PERSIST_THROTTLE_MS = 2500;
 function buildPromptPreview(prompt) {
   return truncateAction(prompt, 160);
 }
@@ -31585,9 +31671,25 @@ var WorkerManager = class {
         1,
         rec.turn_count || (Array.isArray(rec.turns) ? rec.turns.length : 0) || 1
       );
-      const parser = new AgyStreamParser(1, restoredTurnCount);
+      const parser = new AgyStreamParser(
+        1,
+        restoredTurnCount,
+        rec.phase_started_at || rec.started_at
+      );
       if (Array.isArray(rec.recent_activity) && rec.recent_activity.length > 0) {
         parser.seedHistoricalActivity(rec.recent_activity);
+      }
+      if (rec.phase && rec.phase !== "stopping" && rec.phase !== "stopped") {
+        parser.state.phase = rec.phase;
+      } else if (rec.status === "completed") {
+        parser.state.phase = "completed";
+      } else if (rec.status === "failed") {
+        parser.state.phase = "failed";
+      } else if (ownedByLiveSibling) {
+        parser.state.phase = "thinking";
+      }
+      if (rec.last_tool_summary !== void 0) {
+        parser.state.lastToolSummary = rec.last_tool_summary;
       }
       parser.state.conversationId = rec.conversation_id ?? null;
       parser.state.effectiveModel = rec.model ?? null;
@@ -31638,12 +31740,15 @@ var WorkerManager = class {
         signal: markInterrupted ? "SIGTERM" : rec.signal ?? null,
         turnCount: restoredTurnCount,
         stepCount: rec.step_count ?? null,
+        persistedLiveStepCount: typeof rec.live_step_count === "number" && Number.isFinite(rec.live_step_count) ? Math.max(0, Math.floor(rec.live_step_count)) : 0,
+        lastPhasePersistMs: 0,
         currentPrompt: latestPrompt,
         turns: restoredTurns,
         reportPath: rec.report_path ?? null,
         commandPreview: rec.command_preview || "",
         error: markInterrupted ? "MCP server restarted while worker was running" : rec.error ?? null,
         stopRequested: markInterrupted,
+        stoppingAtIso: null,
         timedOut: false,
         timeoutTimer: null,
         lockedConversationId: null,
@@ -31714,6 +31819,12 @@ var WorkerManager = class {
         worker.reportPath = disk.report_path ?? worker.reportPath;
         worker.turnCount = Math.max(1, disk.turn_count || worker.turnCount);
         worker.stepCount = disk.step_count ?? worker.stepCount;
+        if (typeof disk.live_step_count === "number" && Number.isFinite(disk.live_step_count)) {
+          worker.persistedLiveStepCount = Math.max(
+            worker.persistedLiveStepCount,
+            Math.floor(disk.live_step_count)
+          );
+        }
         if (Array.isArray(disk.turns) && disk.turns.length > 0) {
           worker.turns = disk.turns.map((t) => ({ ...t }));
         }
@@ -31737,6 +31848,9 @@ var WorkerManager = class {
         worker.parser.state.finalResponse = disk.final_response ?? "";
         worker.parser.state.usage = disk.usage ? { ...disk.usage } : null;
         worker.parser.state.currentAction = disk.current_action || "Completed";
+        if (disk.last_tool_summary !== void 0) {
+          worker.parser.state.lastToolSummary = disk.last_tool_summary;
+        }
         worker.parser.state.resultStatus = disk.status === "completed" ? "SUCCESS" : disk.status === "failed" ? "ERROR" : null;
         worker.parser.state.resultError = disk.error ?? null;
         worker.parser.state.deniedActions = Array.isArray(disk.denied_actions) ? disk.denied_actions.slice() : [];
@@ -31776,6 +31890,15 @@ var WorkerManager = class {
         changed = true;
         continue;
       }
+      if (typeof disk.turn_count === "number" && disk.turn_count > worker.turnCount) {
+        worker.turnCount = disk.turn_count;
+        worker.persistedLiveStepCount = 0;
+        changed = true;
+      }
+      if (typeof disk.live_step_count === "number" && Number.isFinite(disk.live_step_count) && Math.floor(disk.live_step_count) > worker.persistedLiveStepCount) {
+        worker.persistedLiveStepCount = Math.floor(disk.live_step_count);
+        changed = true;
+      }
       if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
         const diskMaxActSeq = disk.recent_activity.reduce(
           (max, evt) => typeof evt?.seq === "number" && evt.seq > max ? evt.seq : max,
@@ -31805,6 +31928,17 @@ var WorkerManager = class {
       if (disk.current_action && disk.current_action !== worker.parser.state.currentAction) {
         worker.parser.state.currentAction = disk.current_action;
         worker.updatedAtIso = disk.updated_at || worker.updatedAtIso;
+        changed = true;
+      }
+      if (disk.phase && disk.phase !== "stopping" && disk.phase !== "stopped" && disk.phase !== worker.parser.state.phase) {
+        worker.parser.state.phase = disk.phase;
+        if (disk.phase_started_at) {
+          worker.parser.state.phaseStartedAt = disk.phase_started_at;
+        }
+        changed = true;
+      }
+      if (disk.last_tool_summary !== void 0 && disk.last_tool_summary !== worker.parser.state.lastToolSummary) {
+        worker.parser.state.lastToolSummary = disk.last_tool_summary;
         changed = true;
       }
     }
@@ -31954,7 +32088,7 @@ var WorkerManager = class {
       if (this.shuttingDown) {
         throw new Error("Subagent Hub is shutting down.");
       }
-      const parser = new AgyStreamParser(1, 1);
+      const parser = new AgyStreamParser(1, 1, startedAtIso);
       if (conversationId) {
         parser.state.conversationId = conversationId;
         parser.state.currentAction = `Resuming conversation ${conversationId.slice(0, 12)}\u2026`;
@@ -31999,12 +32133,15 @@ var WorkerManager = class {
         signal: null,
         turnCount: 1,
         stepCount: null,
+        persistedLiveStepCount: 0,
+        lastPhasePersistMs: 0,
         currentPrompt: redactSecrets(prompt),
         turns: [initialTurn],
         reportPath: null,
         commandPreview: handle.commandPreview,
         error: null,
         stopRequested: false,
+        stoppingAtIso: null,
         timedOut: false,
         timeoutTimer: null,
         lockedConversationId: conversationId ?? null,
@@ -32182,7 +32319,7 @@ var WorkerManager = class {
         resolveDone = resolve;
       });
       const prevActivity = existing.parser.getActivity();
-      const nextParser = new AgyStreamParser(existing.parser.activityNextSeq, nextTurn);
+      const nextParser = new AgyStreamParser(existing.parser.activityNextSeq, nextTurn, nowIso);
       nextParser.seedHistoricalActivity(prevActivity);
       nextParser.state.conversationId = targetConversationId;
       nextParser.state.effectiveModel = nextModel ?? null;
@@ -32231,11 +32368,14 @@ var WorkerManager = class {
       existing.signal = null;
       existing.turnCount = nextTurn;
       existing.stepCount = null;
+      existing.persistedLiveStepCount = 0;
+      existing.lastPhasePersistMs = 0;
       existing.currentPrompt = redactSecrets(prompt);
       existing.turns.push(newTurnRecord);
       existing.commandPreview = handle.commandPreview;
       existing.error = null;
       existing.stopRequested = false;
+      existing.stoppingAtIso = null;
       existing.timedOut = false;
       existing.lockedConversationId = targetConversationId;
       existing.handle = handle;
@@ -32533,6 +32673,7 @@ var WorkerManager = class {
       );
     }
     worker.stopRequested = true;
+    worker.stoppingAtIso = (/* @__PURE__ */ new Date()).toISOString();
     worker.parser.state.currentAction = "Stopping process tree\u2026";
     worker.logs.push("system", "Stop requested; terminating worker process tree.");
     worker.parser.pushExternalActivity("system", "active", "Stopping process tree\u2026");
@@ -32689,9 +32830,17 @@ var WorkerManager = class {
           worker.lockedConversationId = update.conversationId;
           this.activeConversations.add(update.conversationId);
         }
+        worker.lastPhasePersistMs = Date.now();
         this.schedulePersist();
+      } else if (update.phaseChanged) {
+        const now = Date.now();
+        worker.updatedAtIso = new Date(now).toISOString();
+        if (now - worker.lastPhasePersistMs >= PHASE_PERSIST_THROTTLE_MS) {
+          worker.lastPhasePersistMs = now;
+          this.schedulePersist();
+        }
       }
-      if (update.currentAction || update.conversationId || update.hasResult || update.activityEvent) {
+      if (update.currentAction || update.phaseChanged || update.conversationId || update.hasResult || update.activityEvent) {
         this.bumpRevision();
       }
     };
@@ -32868,6 +33017,7 @@ var WorkerManager = class {
     worker.exitCode = outcome.exitCode;
     worker.signal = outcome.signal;
     worker.error = outcome.error;
+    worker.stoppingAtIso = null;
     worker.parser.state.currentAction = outcome.action;
     worker.handle = null;
     const currentTurn = worker.turns[worker.turns.length - 1];
@@ -32953,6 +33103,9 @@ var WorkerManager = class {
       permission_mode: summary.permission_mode,
       cwd: summary.cwd,
       status: summary.status,
+      phase: summary.phase,
+      phase_started_at: summary.phase_started_at,
+      last_tool_summary: summary.last_tool_summary,
       pid: worker.pid,
       owner_pid: worker.ownerPid,
       started_at: summary.started_at,
@@ -32965,6 +33118,7 @@ var WorkerManager = class {
       conversation_id: summary.conversation_id,
       turn_count: summary.turn_count,
       step_count: summary.step_count,
+      live_step_count: summary.live_step_count,
       prompt_preview: summary.prompt_preview,
       report_path: summary.report_path,
       command_preview: summary.command_preview,
@@ -32995,9 +33149,28 @@ var WorkerManager = class {
     }
     return raw ? redactSecrets(raw) : "";
   }
+  resolveWorkerPhase(worker) {
+    if (worker.status === "completed") return "completed";
+    if (worker.status === "failed") return "failed";
+    if (worker.status === "stopped") return "stopped";
+    if (worker.stopRequested) return "stopping";
+    const raw = worker.parser.state.phase;
+    if (raw === "starting" || raw === "thinking" || raw === "tool" || raw === "responding") {
+      return raw;
+    }
+    return "thinking";
+  }
   toSummary(worker) {
     const elapsedMs = worker.status === "running" ? Math.max(0, Date.now() - worker.startedAtMs) : worker.persistedElapsedMs ?? Math.max(0, (worker.finishedAtMs ?? Date.now()) - worker.startedAtMs);
     const state = worker.parser.state;
+    const phase = this.resolveWorkerPhase(worker);
+    const phaseStartedAt = phase === "stopping" ? worker.stoppingAtIso ?? worker.updatedAtIso : worker.status === "running" ? state.phaseStartedAt || worker.startedAtIso : worker.finishedAtIso ?? worker.updatedAtIso;
+    const liveStepCount = Math.max(
+      worker.parser.liveStepCount,
+      worker.persistedLiveStepCount,
+      worker.stepCount ?? 0
+    );
+    const responseChars = (state.finalResponse ?? state.streamedResponse ?? "").length;
     const tailSummary = worker.logs.getTail(3).map((entry) => truncateAction(`[${entry.stream}] ${entry.text}`, 140));
     let reportUri = null;
     if (worker.reportPath) {
@@ -33018,6 +33191,11 @@ var WorkerManager = class {
       permission_mode: worker.permissionMode,
       cwd: worker.cwd,
       status: worker.status,
+      phase,
+      phase_started_at: phaseStartedAt,
+      live_step_count: liveStepCount,
+      response_chars: responseChars,
+      last_tool_summary: state.lastToolSummary,
       started_at: worker.startedAtIso,
       finished_at: worker.finishedAtIso,
       elapsed_ms: elapsedMs,
@@ -33080,7 +33258,7 @@ var WorkerManager = class {
 
 // src/mcp-server.ts
 var PANEL_RESOURCE_URI = "ui://subagent-hub/panel.html";
-var SERVER_VERSION = "0.7.1";
+var SERVER_VERSION = "0.8.2";
 function escapeHtmlText(raw) {
   return raw.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
@@ -33185,7 +33363,10 @@ function createSubagentHubServer(options) {
       mimeType: p,
       _meta: {
         ui: {
-          prefersBorder: false
+          prefersBorder: false,
+          permissions: {
+            clipboardWrite: {}
+          }
         }
       }
     },
@@ -33213,7 +33394,10 @@ function createSubagentHubServer(options) {
             text: html,
             _meta: {
               ui: {
-                prefersBorder: false
+                prefersBorder: false,
+                permissions: {
+                  clipboardWrite: {}
+                }
               }
             }
           }

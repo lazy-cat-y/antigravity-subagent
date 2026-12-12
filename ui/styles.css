@@ -12,6 +12,7 @@
   --text-secondary: var(--color-text-secondary, #57606a);
   --text-tertiary: var(--color-text-tertiary, #7a838e);
   --text-info: var(--color-text-info, #0969da);
+  --text-thinking: var(--color-text-thinking, #7c3aed);
   --text-success: var(--color-text-success, #1a7f37);
   --text-warning: var(--color-text-warning, #9a6700);
   --text-danger: var(--color-text-danger, #cf222e);
@@ -40,6 +41,7 @@
   --text-secondary: var(--color-text-secondary, #9da7b3);
   --text-tertiary: var(--color-text-tertiary, #768390);
   --text-info: var(--color-text-info, #58a6ff);
+  --text-thinking: var(--color-text-thinking, #a78bfa);
   --text-success: var(--color-text-success, #3fb950);
   --text-warning: var(--color-text-warning, #d29922);
   --text-danger: var(--color-text-danger, #f85149);
@@ -65,6 +67,7 @@
     --text-secondary: var(--color-text-secondary, #9da7b3);
     --text-tertiary: var(--color-text-tertiary, #768390);
     --text-info: var(--color-text-info, #58a6ff);
+    --text-thinking: var(--color-text-thinking, #a78bfa);
     --text-success: var(--color-text-success, #3fb950);
     --text-warning: var(--color-text-warning, #d29922);
     --text-danger: var(--color-text-danger, #f85149);
@@ -530,6 +533,35 @@ body {
   animation: pulse-dot 1.5s infinite;
 }
 
+.dot-starting {
+  background: transparent;
+  border: 2px solid color-mix(in srgb, var(--text-info) 60%, var(--text-tertiary));
+  animation: phase-breathe 1.6s ease-in-out infinite;
+}
+
+.dot-thinking {
+  background: var(--text-thinking);
+  animation: phase-dot-ring 2.2s ease-in-out infinite;
+  --phase-color: var(--text-thinking);
+}
+
+.dot-tool {
+  background: var(--text-info);
+  animation: phase-dot-ring 1.4s ease-out infinite;
+  --phase-color: var(--text-info);
+}
+
+.dot-responding {
+  background: var(--text-success);
+  animation: phase-dot-ring 1.4s ease-out infinite;
+  --phase-color: var(--text-success);
+}
+
+.dot-stopping {
+  background: var(--text-warning);
+  animation: phase-fast-pulse 0.75s ease-in-out infinite;
+}
+
 .dot-completed {
   background: var(--text-success);
 }
@@ -551,6 +583,54 @@ body {
   }
   100% {
     box-shadow: 0 0 0 0 rgba(56, 139, 253, 0);
+  }
+}
+
+@keyframes phase-dot-ring {
+  0% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--phase-color, var(--text-info)) 55%, transparent);
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+@keyframes phase-breathe {
+  0%, 100% {
+    opacity: 0.28;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes phase-fast-pulse {
+  0%, 100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes phase-bar-slide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+@keyframes card-glow {
+  0%, 100% {
+    box-shadow: 0 0 0 0 color-mix(in srgb, var(--phase-color, var(--text-info)) 0%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--phase-color, var(--text-info)) 22%, transparent);
   }
 }
 
@@ -635,11 +715,115 @@ body {
 }
 
 .worker-card {
+  position: relative;
   border: 1px solid var(--border-primary);
   border-radius: 9px;
   background: var(--bg-secondary);
   overflow: hidden;
-  transition: border-color 120ms ease;
+  transition: border-color 180ms ease, box-shadow 220ms ease, opacity 180ms ease;
+}
+
+.phase-starting {
+  --phase-color: color-mix(in srgb, var(--text-info) 58%, var(--text-tertiary));
+}
+
+.phase-thinking {
+  --phase-color: var(--text-thinking);
+}
+
+.phase-tool {
+  --phase-color: var(--text-info);
+}
+
+.phase-responding {
+  --phase-color: var(--text-success);
+}
+
+.phase-stopping {
+  --phase-color: var(--text-warning);
+}
+
+.phase-stopped {
+  --phase-color: var(--text-tertiary);
+}
+
+.phase-completed {
+  --phase-color: var(--text-success);
+}
+
+.phase-failed {
+  --phase-color: var(--text-danger);
+}
+
+.card-topbar {
+  position: relative;
+  height: 2.5px;
+  width: 100%;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--border-primary) 45%, transparent);
+}
+
+.card-topbar-fill {
+  position: absolute;
+  inset: 0;
+}
+
+.worker-card.phase-starting .card-topbar-fill {
+  background: linear-gradient(90deg, transparent 0%, var(--phase-color) 50%, transparent 100%);
+  animation: phase-breathe 2.1s ease-in-out infinite;
+}
+
+.worker-card.phase-thinking .card-topbar-fill {
+  background: linear-gradient(90deg, transparent 5%, var(--phase-color) 50%, transparent 95%);
+  animation: phase-breathe 2.6s ease-in-out infinite;
+}
+
+.worker-card.phase-tool .card-topbar-fill {
+  width: 42%;
+  background: linear-gradient(90deg, transparent 0%, var(--phase-color) 50%, transparent 100%);
+  animation: phase-bar-slide 1.35s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.worker-card.phase-responding .card-topbar-fill {
+  width: 55%;
+  background: linear-gradient(90deg, transparent 0%, var(--phase-color) 65%, transparent 100%);
+  animation: phase-bar-slide 1.5s linear infinite;
+}
+
+.worker-card.phase-stopping .card-topbar-fill {
+  background: var(--phase-color);
+  animation: phase-fast-pulse 0.85s ease-in-out infinite;
+}
+
+.worker-card.phase-stopped .card-topbar {
+  background: repeating-linear-gradient(
+    -45deg,
+    color-mix(in srgb, var(--text-warning) 48%, var(--text-tertiary)) 0 5px,
+    transparent 5px 10px
+  );
+}
+
+.worker-card.phase-stopped {
+  border-style: dashed;
+  opacity: 0.9;
+}
+
+.worker-card.phase-completed .card-topbar-fill {
+  background: color-mix(in srgb, var(--phase-color) 58%, transparent);
+}
+
+.worker-card.phase-failed .card-topbar-fill {
+  background: var(--phase-color);
+}
+
+.worker-card.phase-failed {
+  border-color: color-mix(in srgb, var(--text-danger) 45%, var(--border-primary));
+}
+
+/* Finalized Option A: Card Glow ("卡片微光") on active phases */
+.worker-card.is-active {
+  border-color: color-mix(in srgb, var(--phase-color) 52%, var(--border-primary));
+  animation: card-glow 2.4s ease-in-out infinite;
 }
 
 .worker-card.expanded {
@@ -797,7 +981,14 @@ body {
   font-family: var(--font-mono);
 }
 
+.badge-resumable {
+  background: var(--bg-warning);
+  color: var(--text-warning);
+}
+
 .action-strip {
+  position: relative;
+  overflow: hidden;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -805,32 +996,64 @@ body {
   border-radius: 6px;
   background: var(--bg-primary);
   border: 1px solid var(--border-secondary);
+  border-left: 3px solid var(--phase-color, var(--border-primary));
   font-size: 11.5px;
   color: var(--text-primary);
   min-width: 0;
 }
 
-.action-strip.status-running {
-  border-left: 3px solid var(--text-info);
+.worker-card.is-active .action-strip::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    100deg,
+    transparent 15%,
+    color-mix(in srgb, var(--phase-color, var(--text-info)) 16%, transparent) 50%,
+    transparent 85%
+  );
+  transform: translateX(-100%);
+  animation: steps-shimmer 2.1s ease-in-out infinite;
+  pointer-events: none;
 }
 
-.action-strip.status-completed {
-  border-left: 3px solid var(--text-success);
+.worker-card.phase-thinking .action-strip::before {
+  animation-duration: 2.8s;
 }
 
-.action-strip.status-failed {
-  border-left: 3px solid var(--text-danger);
+.worker-card.phase-stopping .action-strip::before {
+  animation-duration: 1.1s;
 }
 
-.action-strip.status-stopped {
-  border-left: 3px solid var(--text-tertiary);
+.phase-pill {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  color: var(--phase-color, var(--text-secondary));
+  background: color-mix(in srgb, var(--phase-color, var(--text-secondary)) 14%, transparent);
 }
 
 .action-text {
+  position: relative;
+  z-index: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
+  color: var(--text-secondary);
+}
+
+.action-text.is-mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
 }
 
 .detail-panel {
@@ -1617,7 +1840,7 @@ details[open] > summary > .strip-caret {
 }
 
 .steps-strip.is-running {
-  border-color: var(--border-info);
+  border-color: color-mix(in srgb, var(--phase-color, var(--text-info)) 65%, var(--border-secondary));
 }
 
 .steps-strip.is-failed {
@@ -1653,12 +1876,16 @@ details[open] > summary > .strip-caret {
   background: linear-gradient(
     100deg,
     transparent 15%,
-    rgba(56, 139, 253, 0.16) 50%,
+    color-mix(in srgb, var(--phase-color, var(--text-info)) 16%, transparent) 50%,
     transparent 85%
   );
   transform: translateX(-100%);
   animation: steps-shimmer 1.8s ease-in-out infinite;
   pointer-events: none;
+}
+
+.steps-strip.phase-thinking > .steps-strip-summary::before {
+  animation-duration: 2.6s;
 }
 
 @keyframes steps-shimmer {
@@ -1671,8 +1898,20 @@ details[open] > summary > .strip-caret {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dot-running {
+  .dot-running,
+  .dot-starting,
+  .dot-thinking,
+  .dot-tool,
+  .dot-responding,
+  .dot-stopping,
+  .worker-card.is-active,
+  .worker-card .card-topbar-fill {
     animation: none;
+  }
+  .worker-card.is-active .action-strip::before {
+    animation: none;
+    transform: none;
+    background: color-mix(in srgb, var(--phase-color, var(--text-info)) 8%, transparent);
   }
   .chevron {
     transition: none;
@@ -1680,7 +1919,7 @@ details[open] > summary > .strip-caret {
   .steps-strip.is-running > .steps-strip-summary::before {
     animation: none;
     transform: none;
-    background: rgba(56, 139, 253, 0.08);
+    background: color-mix(in srgb, var(--phase-color, var(--text-info)) 8%, transparent);
   }
   .steps-strip.is-running .steps-icon {
     animation: none;
@@ -1701,7 +1940,7 @@ details[open] > summary > .strip-caret {
 }
 
 .steps-strip.is-running .steps-icon {
-  color: var(--text-info);
+  color: var(--phase-color, var(--text-info));
   animation: steps-pulse-opacity 1.2s ease-in-out infinite;
 }
 

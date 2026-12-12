@@ -14,7 +14,7 @@ test('renderSafeMarkdown renders headings, tables, code blocks, lists, links, an
     '',
     '| Severity | Type | File |',
     '| --- | --- | --- |',
-    '| P0 | `string | undefined` | `agy-adapter.ts` \\| core |',
+    '| P0 | `string \\| undefined` | `agy-adapter.ts` \\| core |',
     '',
     '```ts',
     'const x = "<script>alert(1)</script>";',

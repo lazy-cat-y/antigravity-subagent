@@ -1272,3 +1272,70 @@ test('v0.6.1 regressions: P1-1 invalid filter rejection, P1-2 multi-workspace is
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('v0.8.2 NEW-P2-2: FileWorkerStore redacts last_tool_summary and name, and persisted live_step_count survives restart', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subagent-hub-v082-test-'));
+  const dataDir = path.join(tmpDir, 'data');
+  const store = new FileWorkerStore(dataDir, 'workers.json', { coalesceMs: 0 });
+
+  try {
+    await store.save([
+      {
+        worker_id: 'wrk_v082_1',
+        backend: 'agy',
+        name: 'auditor sk-proj-secret1234567890abcd',
+        chat_id: '9ad71c88b3fd',
+        chat_name: 'Audit',
+        model: 'gemini-4-carbon-high',
+        effort: null,
+        permission_mode: 'read-only',
+        cwd: tmpDir,
+        status: 'completed',
+        phase: 'completed',
+        phase_started_at: '2026-12-12T10:00:00.000Z',
+        last_tool_summary: 'run_command: curl -H "Authorization: Bearer super_secret_token_999" https://x.test',
+        started_at: '2026-12-12T09:50:00.000Z',
+        updated_at: '2026-12-12T10:00:00.000Z',
+        finished_at: '2026-12-12T10:00:00.000Z',
+        elapsed_ms: 600000,
+        current_action: 'Completed',
+        exit_code: 0,
+        signal: null,
+        conversation_id: 'conv-v082',
+        turn_count: 1,
+        step_count: null,
+        live_step_count: 52,
+        command_preview: 'agy',
+        denied_actions: [],
+        error: null,
+        final_response: 'Done',
+        turns: [],
+        usage: null,
+        total_log_lines: 10,
+        dropped_log_lines: 0,
+        recent_logs: [],
+        recent_activity: [
+          { seq: 99, ts: '2026-12-12T10:00:00.000Z', kind: 'result', state: 'done', label: 'Completed', turn: 1 },
+        ],
+      },
+    ]);
+
+    const rawDisk = await fs.readFile(store.filePath, 'utf8');
+    assert.ok(!rawDisk.includes('sk-proj-secret1234567890abcd'), 'name secret must be redacted on disk');
+    assert.ok(!rawDisk.includes('super_secret_token_999'), 'last_tool_summary secret must be redacted on disk');
+    assert.ok(rawDisk.includes('[REDACTED_API_KEY]'));
+    assert.ok(rawDisk.includes('[REDACTED]'));
+
+    const mgr = new WorkerManager(new ScriptedNodeAdapter(), { store });
+    try {
+      await mgr.loadPersistedWorkers();
+      const list = mgr.listSubagents();
+      assert.equal(list.workers.length, 1);
+      assert.equal(list.workers[0]?.live_step_count, 52, 'Persisted live_step_count (52) must survive restart without shrinking to recent_activity tail');
+    } finally {
+      await mgr.shutdownAll();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

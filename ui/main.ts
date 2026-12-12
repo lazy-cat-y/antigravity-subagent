@@ -19,8 +19,10 @@ import {
   buildChatMenuOptions,
   type ChatMenuOption,
   computeNextChatSelection,
+  computePhaseCardPresentation,
   computeStepsAutoOpen,
   computeStepsSummaryLabel,
+  copyTextWithFallback,
   didCursorReset,
   filterActivityForTurn,
   formatChatDisplayLabel,
@@ -31,6 +33,7 @@ import {
   normalizeUiCwdKey,
   parseChatSelection,
   resolveDetailTurnView,
+  resolveEffectiveWorkerPhase,
   shouldRefreshRawOnTabSwitch,
   shouldResetTurnDisclosure,
   summarizeTurnPrompt,
@@ -102,6 +105,7 @@ interface ListCardDom {
   deleteBtn: HTMLButtonElement;
   badges: HTMLElement;
   actionStrip: HTMLElement;
+  actionPill: HTMLElement;
   actionText: HTMLElement;
 }
 
@@ -144,10 +148,11 @@ const state = {
 };
 
 const cardDomById = new Map<string, ListCardDom>();
+const buttonFeedbackTimers = new WeakMap<HTMLButtonElement, number>();
 let pendingPromptSync: { workerId: string; open: boolean } | null = null;
 let pendingStepsSync: { workerId: string; open: boolean } | null = null;
 
-const app = new App({ name: 'subagent-hub', version: '0.7.1' }, {});
+const app = new App({ name: 'subagent-hub', version: '0.8.2' }, {});
 
 // Global & Master List View elements
 const elSrStatus = document.getElementById('sr-status')!;
@@ -297,41 +302,74 @@ function autoResizeFollowupInput(): void {
   elDetailFollowupInput.style.height = `${nextHeight}px`;
 }
 
-async function copyText(text: string, button?: HTMLButtonElement): Promise<boolean> {
-  const originalLabel = button?.textContent ?? '';
+function execCommandCopyFallback(text: string): boolean {
+  const prevActive = document.activeElement as HTMLElement | null;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.readOnly = true;
+  textarea.setAttribute('aria-hidden', 'true');
+  textarea.style.position = 'fixed';
+  textarea.style.left = '-9999px';
+  textarea.style.top = '0';
+  textarea.style.opacity = '0';
+  textarea.style.pointerEvents = 'none';
+  document.body.appendChild(textarea);
   try {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-    } else {
-      const textarea = document.createElement('textarea');
-      textarea.value = text;
-      textarea.style.position = 'fixed';
-      textarea.style.opacity = '0';
-      document.body.appendChild(textarea);
-      textarea.select();
-      document.execCommand('copy');
-      document.body.removeChild(textarea);
+    textarea.focus({ preventScroll: true });
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } finally {
+    document.body.removeChild(textarea);
+    try {
+      prevActive?.focus?.({ preventScroll: true });
+    } catch {
+      // Ignore focus restore errors if previous element was detached.
     }
-    if (button) {
-      button.textContent = 'Copied';
-      window.setTimeout(() => {
-        if (button.textContent === 'Copied') {
-          button.textContent = originalLabel;
-        }
-      }, 1200);
+  }
+}
+
+function setButtonTransientLabel(
+  button: HTMLButtonElement | undefined,
+  feedback: string,
+  durationMs: number,
+  fallbackDefault = 'Copy',
+): void {
+  if (!button) return;
+  if (!button.dataset.origLabel) {
+    button.dataset.origLabel = button.textContent?.trim() || fallbackDefault;
+  }
+  const origLabel = button.dataset.origLabel;
+  const prevTimer = buttonFeedbackTimers.get(button);
+  if (prevTimer !== undefined) {
+    window.clearTimeout(prevTimer);
+  }
+  button.textContent = feedback;
+  const timerId = window.setTimeout(() => {
+    buttonFeedbackTimers.delete(button);
+    if (button.textContent === feedback) {
+      button.textContent = origLabel;
     }
-    return true;
-  } catch {
-    if (button) {
-      button.textContent = 'Copy failed';
-      window.setTimeout(() => {
-        if (button.textContent === 'Copy failed') {
-          button.textContent = originalLabel;
-        }
-      }, 1500);
-    }
+  }, durationMs);
+  buttonFeedbackTimers.set(button, timerId);
+}
+
+async function copyText(text: string, button?: HTMLButtonElement): Promise<boolean> {
+  if (!text) {
+    setButtonTransientLabel(button, 'Empty', 1200);
     return false;
   }
+
+  const ok = await copyTextWithFallback(text, {
+    writeClipboard:
+      navigator.clipboard && typeof navigator.clipboard.writeText === 'function'
+        ? (value) => navigator.clipboard.writeText(value)
+        : undefined,
+    execCommandCopy: execCommandCopyFallback,
+  });
+
+  setButtonTransientLabel(button, ok ? 'Copied' : 'Copy failed', ok ? 1200 : 1500);
+  return ok;
 }
 
 async function openFileUriInAntigravity(uri: string): Promise<boolean> {
@@ -359,8 +397,10 @@ async function handleLinkClick(href: string, workerId: string): Promise<void> {
     }
     const opened = await openFileUriInAntigravity(href);
     if (!opened) {
-      await copyText(href);
-      cache.reportHint = `Could not open in fileView; copied URI: ${href}`;
+      const copied = await copyText(href);
+      cache.reportHint = copied
+        ? `Could not open in fileView; copied URI: ${href}`
+        : `Could not open in fileView (URI): ${href}`;
       syncDetailViewIfActive(workerId);
     }
     return;
@@ -790,10 +830,17 @@ async function handleDeleteWorker(workerId: string): Promise<void> {
     if (result.isError) {
       state.bannerError = payload?.error ?? `Failed to remove worker ${workerId}`;
     } else {
-      if (state.selectedWorkerId === workerId) {
-        closeDetailView(true);
-      }
+      const wasSelected = state.selectedWorkerId === workerId;
       ingestSnapshot(payload);
+      if (wasSelected) {
+        if (state.selectedWorkerId === workerId) {
+          closeDetailView(true);
+        } else {
+          // ingestSnapshot already removed the deleted card & closed detail view;
+          // restore keyboard focus explicitly since disabling #detail-delete-btn blurred focus.
+          elBtnRefresh.focus();
+        }
+      }
     }
   } catch (err) {
     state.bannerError = err instanceof Error ? err.message : String(err);
@@ -1102,6 +1149,13 @@ function renderBadgesHtml(worker: WorkerSummary, includeChatBadge: boolean): str
   if (worker.turn_count > 1) {
     parts.push(`<span class="badge badge-turn">${worker.turn_count} turns</span>`);
   }
+  const steps = worker.live_step_count ?? 0;
+  if (worker.status === 'running' && steps > 0) {
+    parts.push(`<span class="badge badge-turn">${steps === 1 ? '1 step' : `${steps} steps`}</span>`);
+  }
+  if (worker.status === 'stopped' && worker.conversation_id) {
+    parts.push('<span class="badge badge-resumable">Resumable</span>');
+  }
   if (worker.exit_code !== null) {
     const cls = worker.exit_code === 0 ? 'badge-exit-ok' : 'badge-exit-err';
     parts.push(`<span class="badge ${cls}">exit ${worker.exit_code}</span>`);
@@ -1115,6 +1169,7 @@ function createListCardDom(workerId: string): ListCardDom {
   root.dataset.cardId = workerId;
 
   root.innerHTML = `
+    <div class="card-topbar" aria-hidden="true"><div class="card-topbar-fill"></div></div>
     <div class="card-summary">
       <div class="card-row-top">
         <button type="button" class="card-expand-btn" aria-label="Open subagent details">
@@ -1129,7 +1184,7 @@ function createListCardDom(workerId: string): ListCardDom {
         </div>
       </div>
       <div class="badges-row"></div>
-      <div class="action-strip"><span class="action-text"></span></div>
+      <div class="action-strip"><span class="phase-pill"></span><span class="action-text"></span></div>
     </div>
   `;
 
@@ -1142,6 +1197,7 @@ function createListCardDom(workerId: string): ListCardDom {
   const deleteBtn = root.querySelector<HTMLButtonElement>('.delete-btn')!;
   const badges = root.querySelector<HTMLElement>('.badges-row')!;
   const actionStrip = root.querySelector<HTMLElement>('.action-strip')!;
+  const actionPill = root.querySelector<HTMLElement>('.phase-pill')!;
   const actionText = root.querySelector<HTMLElement>('.action-text')!;
 
   openBtn.addEventListener('click', (e) => {
@@ -1177,12 +1233,27 @@ function createListCardDom(workerId: string): ListCardDom {
     deleteBtn,
     badges,
     actionStrip,
+    actionPill,
     actionText,
   };
 }
 
 function patchListCard(card: ListCardDom, worker: WorkerSummary): void {
-  const nextDotClass = `dot dot-${worker.status}`;
+  const isRunning = worker.status === 'running';
+  const isStopping = state.stoppingIds.has(worker.worker_id);
+  const isDeleting = state.deletingIds.has(worker.worker_id);
+  const pres = computePhaseCardPresentation({
+    worker,
+    isStoppingUi: isStopping,
+    nowMs: Date.now(),
+  });
+
+  const nextCardClass = `worker-card phase-${pres.phase}${pres.isActive ? ' is-active' : ''}`;
+  if (card.root.className !== nextCardClass) {
+    card.root.className = nextCardClass;
+  }
+
+  const nextDotClass = `dot dot-${pres.phase}`;
   if (card.dot.className !== nextDotClass) {
     card.dot.className = nextDotClass;
   }
@@ -1197,10 +1268,6 @@ function patchListCard(card: ListCardDom, worker: WorkerSummary): void {
     card.timer.textContent = clockText;
   }
 
-  const isRunning = worker.status === 'running';
-  const isStopping = state.stoppingIds.has(worker.worker_id);
-  const isDeleting = state.deletingIds.has(worker.worker_id);
-
   card.stopBtn.hidden = !isRunning;
   card.stopBtn.disabled = isStopping;
   card.stopBtn.textContent = isStopping ? 'Stopping…' : 'Stop';
@@ -1209,7 +1276,7 @@ function patchListCard(card: ListCardDom, worker: WorkerSummary): void {
   card.deleteBtn.disabled = isDeleting;
 
   const includeChatBadge = !state.chatSelectValue.startsWith('chat:');
-  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${includeChatBadge ? `${worker.chat_id ?? ''}:${worker.chat_name ?? ''}` : ''}|${worker.turn_count}|${worker.exit_code ?? ''}`;
+  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${includeChatBadge ? `${worker.chat_id ?? ''}:${worker.chat_name ?? ''}` : ''}|${worker.turn_count}|${worker.status}|${worker.live_step_count ?? 0}|${worker.conversation_id ? 1 : 0}|${worker.exit_code ?? ''}`;
   if (card.badges.dataset.sig !== badgeSig) {
     card.badges.dataset.sig = badgeSig;
     card.badges.innerHTML = renderBadgesHtml(worker, includeChatBadge);
@@ -1219,9 +1286,21 @@ function patchListCard(card: ListCardDom, worker: WorkerSummary): void {
   if (card.actionStrip.className !== nextActionStripClass) {
     card.actionStrip.className = nextActionStripClass;
   }
-  if (card.actionText.textContent !== worker.current_action) {
-    card.actionText.textContent = worker.current_action;
-    card.actionStrip.title = worker.current_action;
+  let actionTitleChanged = false;
+  if (card.actionPill.textContent !== pres.pillLabel) {
+    card.actionPill.textContent = pres.pillLabel;
+    actionTitleChanged = true;
+  }
+  const nextTextClass = `action-text${pres.phase === 'tool' ? ' is-mono' : ''}`;
+  if (card.actionText.className !== nextTextClass) {
+    card.actionText.className = nextTextClass;
+  }
+  if (card.actionText.textContent !== pres.detailText) {
+    card.actionText.textContent = pres.detailText;
+    actionTitleChanged = true;
+  }
+  if (actionTitleChanged) {
+    card.actionStrip.title = `${pres.pillLabel} — ${pres.detailText}`;
   }
 }
 
@@ -1614,16 +1693,17 @@ function syncDetailView(): void {
   const detail = cache.detail;
 
   // 1. Header identity, controls & badges
-  elDetailDot.className = `dot dot-${worker.status}`;
+  const isRunning = worker.status === 'running';
+  const isStopping = state.stoppingIds.has(workerId);
+  const isDeleting = state.deletingIds.has(workerId);
+  const activePhase = resolveEffectiveWorkerPhase(worker, isStopping);
+
+  elDetailDot.className = `dot dot-${activePhase}`;
   if (elDetailName.textContent !== worker.name) {
     elDetailName.textContent = worker.name;
     elDetailName.title = `${worker.name} (${worker.worker_id})`;
   }
   elDetailTimer.textContent = formatClock(liveElapsedMs(worker));
-
-  const isRunning = worker.status === 'running';
-  const isStopping = state.stoppingIds.has(workerId);
-  const isDeleting = state.deletingIds.has(workerId);
 
   elDetailStopBtn.hidden = !isRunning;
   elDetailStopBtn.disabled = isStopping;
@@ -1638,7 +1718,7 @@ function syncDetailView(): void {
   elDetailInfoBtn.setAttribute('aria-expanded', String(cache.infoOpen));
   elDetailInfoDrawer.hidden = !cache.infoOpen;
 
-  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${worker.chat_id ?? ''}:${worker.chat_name ?? ''}|${worker.turn_count}|${worker.exit_code ?? ''}`;
+  const badgeSig = `${worker.model ?? 'default'}|${worker.effort ?? ''}|${worker.permission_mode}|${worker.chat_id ?? ''}:${worker.chat_name ?? ''}|${worker.turn_count}|${worker.status}|${worker.live_step_count ?? 0}|${worker.conversation_id ? 1 : 0}|${worker.exit_code ?? ''}`;
   if (elDetailBadges.dataset.sig !== badgeSig || switchingWorker) {
     elDetailBadges.dataset.sig = badgeSig;
     elDetailBadges.innerHTML = renderBadgesHtml(worker, true);
@@ -1801,12 +1881,17 @@ function syncDetailView(): void {
   const logicalSteps = countLogicalSteps(latestEvents);
   const stepsSummary = computeStepsSummaryLabel({
     status: worker.status,
+    phase: activePhase,
+    phaseStartedAt: worker.phase_started_at,
+    lastToolSummary: worker.last_tool_summary,
+    responseChars: Math.max(worker.response_chars ?? 0, responseText.length),
+    nowMs: Date.now(),
     logicalStepCount: logicalSteps,
     currentAction: worker.current_action,
     elapsedLabel: formatClock(liveElapsedMs(worker)),
   });
 
-  elDetailStepsStrip.className = `steps-strip is-${worker.status}`;
+  elDetailStepsStrip.className = `steps-strip is-${worker.status} phase-${activePhase}`;
   elDetailStepsIcon.textContent =
     worker.status === 'running'
       ? '●'
@@ -1941,13 +2026,44 @@ function syncActiveView(): void {
    Event Listeners & Timers
    ============================ */
 
-// Smooth 1-second live elapsed clock tick for running workers in both Master and Detail views.
+// Smooth 1-second live elapsed clock + Thinking phase timer tick in both Master and Detail views.
 window.setInterval(() => {
   if (state.counts.running === 0) return;
+  const nowMs = Date.now();
   if (state.selectedWorkerId) {
     const active = state.workers.find((w) => w.worker_id === state.selectedWorkerId);
     if (active && active.status === 'running') {
       elDetailTimer.textContent = formatClock(liveElapsedMs(active));
+      const phase = resolveEffectiveWorkerPhase(active, state.stoppingIds.has(active.worker_id));
+      if (phase === 'thinking') {
+        const cache = state.caches.get(active.worker_id);
+        if (cache) {
+          const turnView = resolveDetailTurnView({
+            workerTurnCount: active.turn_count,
+            workerPromptPreview: active.prompt_preview ?? '',
+            detail: cache.detail,
+          });
+          const latestEvents = filterActivityForTurn(
+            cache.activity,
+            turnView.latestTurnNum,
+            turnView.totalTurns,
+          );
+          const stepsSummary = computeStepsSummaryLabel({
+            status: active.status,
+            phase,
+            phaseStartedAt: active.phase_started_at,
+            lastToolSummary: active.last_tool_summary,
+            responseChars: Math.max(active.response_chars ?? 0, turnView.responseText.length),
+            nowMs,
+            logicalStepCount: countLogicalSteps(latestEvents),
+            currentAction: active.current_action,
+            elapsedLabel: formatClock(liveElapsedMs(active)),
+          });
+          if (elDetailStepsPrimary.textContent !== stepsSummary.primary) {
+            elDetailStepsPrimary.textContent = stepsSummary.primary;
+          }
+        }
+      }
     }
   } else {
     for (const worker of state.workers) {
@@ -1955,6 +2071,14 @@ window.setInterval(() => {
       const card = cardDomById.get(worker.worker_id);
       if (card) {
         card.timer.textContent = formatClock(liveElapsedMs(worker));
+        const pres = computePhaseCardPresentation({
+          worker,
+          isStoppingUi: state.stoppingIds.has(worker.worker_id),
+          nowMs,
+        });
+        if (pres.phase === 'thinking' && card.actionPill.textContent !== pres.pillLabel) {
+          card.actionPill.textContent = pres.pillLabel;
+        }
       }
     }
   }
@@ -2117,16 +2241,12 @@ elDetailOpenReportBtn.addEventListener('click', async () => {
   const opened = await openFileUriInAntigravity(uri);
   if (opened) {
     cache.reportHint = null;
-    const prev = elDetailOpenReportBtn.textContent;
-    elDetailOpenReportBtn.textContent = 'Opened';
-    window.setTimeout(() => {
-      if (elDetailOpenReportBtn.textContent === 'Opened') {
-        elDetailOpenReportBtn.textContent = prev || '.md';
-      }
-    }, 1400);
+    setButtonTransientLabel(elDetailOpenReportBtn, 'Opened', 1400, '.md');
   } else {
-    await copyText(reportPath);
-    cache.reportHint = `Host declined opening external fileView; report path copied: ${reportPath}`;
+    const copied = await copyText(reportPath);
+    cache.reportHint = copied
+      ? `Host declined opening external fileView; report path copied: ${reportPath}`
+      : `Host declined opening external fileView; report path: ${reportPath}`;
   }
   syncDetailViewIfActive(workerId);
 });

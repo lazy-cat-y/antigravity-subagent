@@ -45,7 +45,7 @@ test('renderSafeMarkdown neutralizes XSS, preserves __init__.py/parenthesized pa
     '',
     '| Col A | Col B |',
     '| --- | --- |',
-    '| `a | b` | escaped \\| pipe |',
+    '| `a \\| b` | escaped \\| pipe |',
     '',
     '1. First item',
     '2. Second item with [bad](JaVaScRiPt:alert(1)) and [data](data:text/html,hi) and <svg onload=alert(1)>',
@@ -53,7 +53,7 @@ test('renderSafeMarkdown neutralizes XSS, preserves __init__.py/parenthesized pa
 
   const html = renderSafeMarkdown(md);
   assert.match(html, /<h2 class="md-h md-h2">Summary<\/h2>/);
-  assert.match(html, /<del>legacy<\/del>/);
+  assert.match(html, /<(?:s|del)>legacy<\/(?:s|del)>/);
   assert.match(html, /<em>emphasis<\/em>/);
   assert.match(html, /<strong>bold<\/strong>/);
   assert.match(html, /<blockquote class="md-quote">/);
@@ -78,4 +78,36 @@ test('renderSafeMarkdown neutralizes XSS, preserves __init__.py/parenthesized pa
   assert.ok(!promptHtml.includes('<a '));
   assert.ok(!promptHtml.includes('data-href='));
   assert.match(promptHtml, /<span class="md-link-disabled">__init__\.py<\/span>/);
+
+  // Markdown images must NOT emit <img> tags (blocks external tracking pixels / SSRF)
+  const imgHtml = renderSafeMarkdown('![tracker](https://evil.example/pixel.png)');
+  assert.ok(!imgHtml.includes('<img'));
+  assert.match(imgHtml, /<span class="md-link-disabled">\[tracker\]<\/span>/);
+});
+
+test('renderSafeMarkdown handles unclosed streaming Markdown links in linear time without ReDoS freeze (v0.8.0)', () => {
+  const longPath =
+    'file:///Users/haoxinyang/Documents/project/mcps/subagent-hub/src/' + 'nested/'.repeat(30) + 'worker-manager.ts';
+  const streamingSample = [
+    '# Streaming Audit Report',
+    '',
+    `- Verified [file-lock.ts](${longPath})`,
+    `- Currently streaming [worker-manager.ts](${longPath}`,
+  ].join('\n');
+
+  const t0 = performance.now();
+  // Simulate 40 incremental mid-link poll frames while streaming a long path without closing `)`.
+  for (let cut = 20; cut < longPath.length; cut += Math.max(1, Math.floor(longPath.length / 40))) {
+    const partial = `Checking [worker-manager.ts](${longPath.slice(0, cut)}`;
+    const rendered = renderSafeMarkdown(partial);
+    assert.ok(!rendered.includes('<a '));
+  }
+  const fullPartial = renderSafeMarkdown(streamingSample);
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(fullPartial.includes('data-href="file:///Users/haoxinyang/'));
+  assert.ok(
+    elapsedMs < 150,
+    `Expected linear-time rendering across 40 mid-link streaming frames, took ${elapsedMs.toFixed(1)}ms`,
+  );
 });

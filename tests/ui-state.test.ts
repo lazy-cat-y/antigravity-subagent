@@ -4,11 +4,15 @@ import type { ActivityEvent, LogEntry } from '../src/types.js';
 import {
   buildChatMenuOptions,
   computeNextChatSelection,
+  computePhaseCardPresentation,
   computeStepsAutoOpen,
   computeStepsSummaryLabel,
+  copyTextWithFallback,
   didCursorReset,
   filterActivityForTurn,
   formatChatDisplayLabel,
+  formatCompactCharCount,
+  formatPhaseDuration,
   groupActivityEvents,
   isFileUriAllowedForWorker,
   isSafeFileUri,
@@ -17,6 +21,7 @@ import {
   normalizeUiCwdKey,
   parseChatSelection,
   resolveDetailTurnView,
+  resolveEffectiveWorkerPhase,
   shouldRefreshRawOnTabSwitch,
   shouldResetTurnDisclosure,
   summarizeTurnPrompt,
@@ -431,4 +436,136 @@ test('v0.7.1 NEW-P1-1: resolveDetailTurnView & shouldResetTurnDisclosure prevent
   assert.equal(synced.latestTurn?.turn, 2);
   assert.equal(synced.latestPrompt, 'Re-audit v0.7.0 fixes (full prompt)');
   assert.equal(synced.responseText, 'Turn 2 live stream...');
+});
+
+test('v0.8.0 Option A phase presentation: computePhaseCardPresentation, formatPhaseDuration, formatCompactCharCount, and Detail Steps phase labels', () => {
+  const baseNow = Date.parse('2026-12-11T10:05:00.000Z');
+  assert.equal(formatPhaseDuration('2026-12-11T10:03:36.000Z', baseNow), '1m 24s');
+  assert.equal(formatPhaseDuration('2026-12-11T10:04:45.000Z', baseNow), '15s');
+  assert.equal(formatCompactCharCount(2450), '2.5k chars');
+  assert.equal(formatCompactCharCount(420), '420 chars');
+
+  const baseWorker = {
+    status: 'running' as const,
+    phase: 'thinking' as const,
+    phase_started_at: '2026-12-11T10:03:36.000Z',
+    live_step_count: 12,
+    step_count: null,
+    response_chars: 0,
+    last_tool_summary: 'read_file: src/mcp-server.ts',
+    current_action: 'Finished read_file: src/mcp-server.ts',
+    conversation_id: 'conv-1',
+    report_path: null,
+    exit_code: null,
+    error: null,
+  };
+
+  // Thinking phase shows live duration + last finished tool instead of appearing frozen
+  const thinking = computePhaseCardPresentation({ worker: baseWorker, nowMs: baseNow });
+  assert.equal(thinking.phase, 'thinking');
+  assert.equal(thinking.isActive, true);
+  assert.equal(thinking.pillLabel, 'Thinking · 1m 24s');
+  assert.equal(thinking.detailText, 'Last: read_file: src/mcp-server.ts');
+
+  // Optimistic UI Stop switches phase immediately to stopping
+  assert.equal(resolveEffectiveWorkerPhase(baseWorker, true), 'stopping');
+  const stopping = computePhaseCardPresentation({
+    worker: baseWorker,
+    isStoppingUi: true,
+    nowMs: baseNow,
+  });
+  assert.equal(stopping.phase, 'stopping');
+  assert.equal(stopping.pillLabel, 'Stopping');
+
+  // Tool phase strips redundant "Running " prefix cleanly
+  const tool = computePhaseCardPresentation({
+    worker: {
+      ...baseWorker,
+      phase: 'tool',
+      current_action: 'Running read_file: ui/main.ts',
+    },
+    nowMs: baseNow,
+  });
+  assert.equal(tool.pillLabel, 'Tool');
+  assert.equal(tool.detailText, 'read_file: ui/main.ts');
+
+  // Writing phase surfaces live streamed char count
+  const writing = computePhaseCardPresentation({
+    worker: {
+      ...baseWorker,
+      phase: 'responding',
+      response_chars: 2450,
+    },
+    nowMs: baseNow,
+  });
+  assert.equal(writing.pillLabel, 'Writing');
+  assert.equal(writing.detailText, 'Streaming response · 2.5k chars…');
+
+  // Stopped terminal state is inactive and shows step count
+  const stopped = computePhaseCardPresentation({
+    worker: {
+      ...baseWorker,
+      status: 'stopped',
+      phase: 'stopped',
+      current_action: 'Stopped by user',
+    },
+    nowMs: baseNow,
+  });
+  assert.equal(stopped.isActive, false);
+  assert.equal(stopped.pillLabel, 'Stopped');
+  assert.equal(stopped.detailText, 'Stopped by user · 12 steps');
+
+  // Detail View Steps strip mirrors Thinking phase & duration live
+  assert.deepEqual(
+    computeStepsSummaryLabel({
+      status: 'running',
+      phase: 'thinking',
+      phaseStartedAt: '2026-12-11T10:03:36.000Z',
+      lastToolSummary: 'read_file: src/mcp-server.ts',
+      nowMs: baseNow,
+      logicalStepCount: 12,
+      currentAction: 'Finished read_file: src/mcp-server.ts',
+      elapsedLabel: '03:42',
+    }),
+    {
+      primary: '12 steps · Thinking · 1m 24s',
+      secondary: 'Last: read_file: src/mcp-server.ts',
+    },
+  );
+});
+
+test('v0.8.1 copyTextWithFallback falls back to execCommand when Clipboard API throws NotAllowedError in sandboxed iframe', async () => {
+  let fallbackValue = '';
+  const okAfterReject = await copyTextWithFallback('hello clipboard', {
+    writeClipboard: async () => {
+      throw new Error('NotAllowedError: blocked by permissions policy');
+    },
+    execCommandCopy: (v) => {
+      fallbackValue = v;
+      return true;
+    },
+  });
+  assert.equal(okAfterReject, true);
+  assert.equal(fallbackValue, 'hello clipboard');
+
+  // If Clipboard API succeeds, fallback is not called
+  let fallbackCalled = false;
+  const okDirect = await copyTextWithFallback('direct', {
+    writeClipboard: async () => {},
+    execCommandCopy: () => {
+      fallbackCalled = true;
+      return true;
+    },
+  });
+  assert.equal(okDirect, true);
+  assert.equal(fallbackCalled, false);
+
+  // If both fail, returns false cleanly
+  const bothFailed = await copyTextWithFallback('nope', {
+    writeClipboard: async () => {
+      throw new Error('blocked');
+    },
+    execCommandCopy: () => false,
+  });
+  assert.equal(bothFailed, false);
 });

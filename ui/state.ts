@@ -5,7 +5,9 @@ import type {
   LogEntry,
   TurnRecord,
   WorkerDetail,
+  WorkerPhase,
   WorkerStatus,
+  WorkerSummary,
 } from '../src/types.js';
 
 export type ActivityDisplayItem =
@@ -521,17 +523,241 @@ export function summarizeTurnPrompt(prompt: string, maxLen = 76): string {
   return `${collapsed.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
 }
 
+export function resolveEffectiveWorkerPhase(
+  worker: Pick<WorkerSummary, 'status'> & { phase?: WorkerPhase },
+  isStoppingUi = false,
+): WorkerPhase {
+  if (isStoppingUi && worker.status === 'running') {
+    return 'stopping';
+  }
+  if (worker.phase) {
+    return worker.phase;
+  }
+  if (worker.status === 'completed') return 'completed';
+  if (worker.status === 'failed') return 'failed';
+  if (worker.status === 'stopped') return 'stopped';
+  return 'thinking';
+}
+
+export function isActiveWorkerPhase(phase: WorkerPhase): boolean {
+  return (
+    phase === 'starting' ||
+    phase === 'thinking' ||
+    phase === 'tool' ||
+    phase === 'responding' ||
+    phase === 'stopping'
+  );
+}
+
+export function formatPhaseDuration(
+  phaseStartedAtIso: string | undefined,
+  nowMs = Date.now(),
+): string {
+  if (!phaseStartedAtIso) {
+    return '';
+  }
+  const parsed = Date.parse(phaseStartedAtIso);
+  if (!Number.isFinite(parsed)) {
+    return '';
+  }
+  const sec = Math.max(0, Math.floor((nowMs - parsed) / 1000));
+  if (sec >= 3600) {
+    const hrs = Math.floor(sec / 3600);
+    const mins = Math.floor((sec % 3600) / 60);
+    return `${hrs}h ${mins}m`;
+  }
+  if (sec >= 60) {
+    return `${Math.floor(sec / 60)}m ${sec % 60}s`;
+  }
+  return `${sec}s`;
+}
+
+export function formatCompactCharCount(chars: number | undefined): string {
+  if (typeof chars !== 'number' || !Number.isFinite(chars) || chars <= 0) {
+    return '';
+  }
+  if (chars >= 1000) {
+    return `${(chars / 1000).toFixed(1)}k chars`;
+  }
+  return `${Math.floor(chars)} chars`;
+}
+
+export interface PhaseCardPresentation {
+  phase: WorkerPhase;
+  isActive: boolean;
+  pillLabel: string;
+  detailText: string;
+}
+
+export function computePhaseCardPresentation(params: {
+  worker: Pick<
+    WorkerSummary,
+    | 'status'
+    | 'current_action'
+    | 'conversation_id'
+    | 'report_path'
+    | 'exit_code'
+    | 'error'
+    | 'step_count'
+  > & {
+    phase?: WorkerPhase;
+    phase_started_at?: string;
+    live_step_count?: number;
+    response_chars?: number;
+    last_tool_summary?: string | null;
+  };
+  isStoppingUi?: boolean;
+  nowMs?: number;
+}): PhaseCardPresentation {
+  const { worker, isStoppingUi = false, nowMs = Date.now() } = params;
+  const phase = resolveEffectiveWorkerPhase(worker, isStoppingUi);
+  const isActive = isActiveWorkerPhase(phase);
+  const steps = Math.max(0, worker.live_step_count ?? worker.step_count ?? 0);
+  const stepsText = steps > 0 ? (steps === 1 ? '1 step' : `${steps} steps`) : '';
+
+  if (phase === 'starting') {
+    return {
+      phase,
+      isActive,
+      pillLabel: 'Starting',
+      detailText: worker.current_action || 'Launching agy & loading session…',
+    };
+  }
+
+  if (phase === 'thinking') {
+    const dur = formatPhaseDuration(worker.phase_started_at, nowMs);
+    const pillLabel = dur ? `Thinking · ${dur}` : 'Thinking';
+    const detailText = worker.last_tool_summary
+      ? `Last: ${worker.last_tool_summary}`
+      : worker.current_action || 'Waiting for model…';
+    return { phase, isActive, pillLabel, detailText };
+  }
+
+  if (phase === 'tool') {
+    const cleaned = worker.current_action
+      ? worker.current_action.replace(/^Running\s+/i, '')
+      : '';
+    return {
+      phase,
+      isActive,
+      pillLabel: 'Tool',
+      detailText: cleaned || worker.last_tool_summary || 'Executing tool…',
+    };
+  }
+
+  if (phase === 'responding') {
+    const charText = formatCompactCharCount(worker.response_chars);
+    return {
+      phase,
+      isActive,
+      pillLabel: 'Writing',
+      detailText: charText
+        ? `Streaming response · ${charText}…`
+        : worker.current_action || 'Streaming response…',
+    };
+  }
+
+  if (phase === 'stopping') {
+    return {
+      phase,
+      isActive,
+      pillLabel: 'Stopping',
+      detailText: 'Terminating process tree…',
+    };
+  }
+
+  if (phase === 'stopped') {
+    const baseText = worker.current_action || 'Stopped by user';
+    const parts = [baseText];
+    if (stepsText) parts.push(stepsText);
+    return {
+      phase,
+      isActive: false,
+      pillLabel: 'Stopped',
+      detailText: parts.join(' · '),
+    };
+  }
+
+  if (phase === 'failed') {
+    const fallback =
+      worker.exit_code !== null ? `exit ${worker.exit_code}` : 'Execution failed';
+    return {
+      phase,
+      isActive: false,
+      pillLabel: '✗ Failed',
+      detailText: worker.error || worker.current_action || fallback,
+    };
+  }
+
+  // completed
+  const doneParts: string[] = [];
+  if (stepsText) doneParts.push(stepsText);
+  doneParts.push(worker.report_path ? 'Report ready (.md)' : worker.current_action || 'Completed');
+  return {
+    phase: 'completed',
+    isActive: false,
+    pillLabel: '✓ Done',
+    detailText: doneParts.join(' · '),
+  };
+}
+
 export function computeStepsSummaryLabel(params: {
   status: WorkerStatus;
+  phase?: WorkerPhase;
+  phaseStartedAt?: string;
+  lastToolSummary?: string | null;
+  responseChars?: number;
+  nowMs?: number;
   logicalStepCount: number;
   currentAction: string;
   elapsedLabel: string;
 }): { primary: string; secondary: string } {
-  const { status, logicalStepCount, currentAction, elapsedLabel } = params;
+  const {
+    status,
+    phase,
+    phaseStartedAt,
+    lastToolSummary,
+    responseChars,
+    nowMs = Date.now(),
+    logicalStepCount,
+    currentAction,
+    elapsedLabel,
+  } = params;
   const stepText =
     logicalStepCount === 1 ? '1 step' : `${logicalStepCount} steps`;
 
   if (status === 'running') {
+    if (phase === 'stopping') {
+      return {
+        primary: 'Stopping',
+        secondary: 'Terminating process tree…',
+      };
+    }
+    if (phase === 'starting') {
+      return {
+        primary: 'Starting',
+        secondary: currentAction || 'Launching agy & loading session…',
+      };
+    }
+    if (phase === 'thinking') {
+      const dur = formatPhaseDuration(phaseStartedAt, nowMs);
+      const thinkLabel = dur ? `Thinking · ${dur}` : 'Thinking';
+      return {
+        primary: logicalStepCount > 0 ? `${stepText} · ${thinkLabel}` : thinkLabel,
+        secondary: lastToolSummary
+          ? `Last: ${lastToolSummary}`
+          : currentAction || 'Waiting for model…',
+      };
+    }
+    if (phase === 'responding') {
+      const charText = formatCompactCharCount(responseChars);
+      return {
+        primary: logicalStepCount > 0 ? `${stepText} · Writing` : 'Writing',
+        secondary: charText
+          ? `Streaming response · ${charText}…`
+          : currentAction || 'Streaming response…',
+      };
+    }
     return {
       primary: logicalStepCount > 0 ? stepText : 'Running',
       secondary: currentAction || 'Working…',
@@ -738,4 +964,33 @@ export function mergeIncrementalRawLogs(
     rawLogs: next,
     renderedRawLogCount: nextRendered,
   };
+}
+
+/**
+ * Attempts async Clipboard API first and falls back to synchronous execCommand('copy') when the
+ * sandboxed iframe Permissions Policy blocks navigator.clipboard.writeText (v0.8.1).
+ */
+export async function copyTextWithFallback(
+  text: string,
+  deps: {
+    writeClipboard?: (value: string) => Promise<void>;
+    execCommandCopy?: (value: string) => boolean;
+  },
+): Promise<boolean> {
+  if (deps.writeClipboard) {
+    try {
+      await deps.writeClipboard(text);
+      return true;
+    } catch {
+      // Fall through to execCommand('copy') fallback (e.g., NotAllowedError in sandboxed iframe).
+    }
+  }
+  if (deps.execCommandCopy) {
+    try {
+      return Boolean(deps.execCommandCopy(text));
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }

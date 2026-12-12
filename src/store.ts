@@ -14,6 +14,7 @@ import type {
   PermissionMode,
   TokenUsage,
   TurnRecord,
+  WorkerPhase,
   WorkerStatus,
 } from './types.js';
 
@@ -41,6 +42,9 @@ export interface PersistedWorkerRecord {
   permission_mode: PermissionMode;
   cwd: string;
   status: WorkerStatus;
+  phase?: WorkerPhase;
+  phase_started_at?: string;
+  last_tool_summary?: string | null;
   pid?: number | null;
   owner_pid?: number | null;
   started_at: string;
@@ -53,6 +57,7 @@ export interface PersistedWorkerRecord {
   conversation_id: string | null;
   turn_count: number;
   step_count?: number | null;
+  live_step_count?: number;
   prompt_preview?: string;
   report_path?: string | null;
   command_preview: string;
@@ -108,7 +113,9 @@ function sanitizeRecordForDisk(rec: PersistedWorkerRecord): PersistedWorkerRecor
   const { scope: _legacyScope, ...rest } = rec;
   return {
     ...rest,
+    name: redactSecrets(rec.name),
     chat_name: rec.chat_name ? redactSecrets(rec.chat_name) : null,
+    last_tool_summary: rec.last_tool_summary ? redactSecrets(rec.last_tool_summary) : null,
     updated_at: rec.updated_at || new Date().toISOString(),
     current_action: redactSecrets(rec.current_action),
     prompt_preview: rec.prompt_preview ? redactSecrets(rec.prompt_preview) : undefined,

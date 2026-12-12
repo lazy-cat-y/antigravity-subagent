@@ -18,7 +18,7 @@ import {
 } from './worker-manager.js';
 
 export const PANEL_RESOURCE_URI = 'ui://subagent-hub/panel.html';
-export const SERVER_VERSION = '0.7.1';
+export const SERVER_VERSION = '0.8.2';
 
 function escapeHtmlText(raw: string): string {
   return raw
@@ -156,6 +156,9 @@ export function createSubagentHubServer(options: CreateServerOptions): McpServer
       _meta: {
         ui: {
           prefersBorder: false,
+          permissions: {
+            clipboardWrite: {},
+          },
         },
       },
     },
@@ -185,6 +188,9 @@ export function createSubagentHubServer(options: CreateServerOptions): McpServer
             _meta: {
               ui: {
                 prefersBorder: false,
+                permissions: {
+                  clipboardWrite: {},
+                },
               },
             },
           },

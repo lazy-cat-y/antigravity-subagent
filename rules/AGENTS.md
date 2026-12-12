@@ -9,9 +9,10 @@ Follow these rules whenever orchestrating external `agy` subagents through the `
    - For code reviews, diff auditing, falsification/verification checks, and read-only codebase exploration, always use `permission_mode: "read-only"` (the default).
    - Never grant `permission_mode: "workspace-write"` to an audit or review subagent, so it cannot silently modify application code or tests.
 
-3. **Group workers by `chat_id` and reuse for follow-ups**
+3. **Group workers by `chat_id`, track in `update_steps`, and reuse for follow-ups**
    - Pass the `[subagent-hub]` `chat_id` injected by plugin hooks (e.g., `"9ad71c88b3fd"`) consistently to `spawn_subagent`, `list_subagents`, and `open_subagent_panel({ chat_id })` so every conversation stays isolated and labeled cleanly in the right-hand panel.
    - Call `open_subagent_panel({ chat_id })` when starting subagent work so the user can monitor live progress in the right-hand `aux_pane`.
+   - When carrying out a multi-step task with the live step checklist (`update_steps`), include each `subagent-hub` delegation as an explicit step (e.g., `"Review changes with carbon-high"`): mark it `in_progress` when calling `spawn_subagent` / `continue_subagent`, and mark it `done` (or `failed`) once the worker finishes.
    - Workers and their `conversation_id`s are persisted across restarts. When following up with an existing subagent, call `continue_subagent(worker_id, prompt)` instead of spawning a cold duplicate worker.
 
 4. **Keep polling, waiting, and context lean**

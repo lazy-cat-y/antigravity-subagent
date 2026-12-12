@@ -95,10 +95,21 @@ export class LineSplitter {
   }
 }
 
+export type StreamPhase =
+  | 'starting'
+  | 'thinking'
+  | 'tool'
+  | 'responding'
+  | 'completed'
+  | 'failed';
+
 export interface StreamParseState {
   conversationId: string | null;
   effectiveModel: string | null;
   effectivePermissionMode: string | null;
+  phase: StreamPhase;
+  phaseStartedAt: string;
+  lastToolSummary: string | null;
   currentAction: string;
   streamedResponse: string;
   finalResponse: string | null;
@@ -112,6 +123,7 @@ export interface StreamParseState {
 
 export interface StreamParseUpdate {
   currentAction?: string;
+  phaseChanged?: boolean;
   conversationId?: string;
   effectiveModel?: string;
   hasResult?: boolean;
@@ -125,34 +137,64 @@ export interface StreamParseUpdate {
 }
 
 export class AgyStreamParser {
-  public readonly state: StreamParseState = {
-    conversationId: null,
-    effectiveModel: null,
-    effectivePermissionMode: null,
-    currentAction: 'Starting agy process…',
-    streamedResponse: '',
-    finalResponse: null,
-    resultStatus: null,
-    resultError: null,
-    usage: null,
-    numTurns: null,
-    deniedActions: [],
-    lastStderrLine: null,
-  };
+  public readonly state: StreamParseState;
 
   private readonly activityLog: ActivityEvent[] = [];
+  private readonly activeToolSteps = new Set<string>();
+  private readonly currentTurnStepKeys = new Set<string>();
   private nextActivitySeq = 1;
   private readonly turn: number;
   private activeResponseStepIndex: number | null = null;
   private responseCharsInCurrentStep = 0;
 
-  constructor(initialActivitySeq = 1, turn = 1) {
+  constructor(initialActivitySeq = 1, turn = 1, startedAtIso = new Date().toISOString()) {
     this.nextActivitySeq = Math.max(1, initialActivitySeq);
     this.turn = Math.max(1, turn);
+    this.state = {
+      conversationId: null,
+      effectiveModel: null,
+      effectivePermissionMode: null,
+      phase: 'starting',
+      phaseStartedAt: startedAtIso,
+      lastToolSummary: null,
+      currentAction: 'Starting agy process…',
+      streamedResponse: '',
+      finalResponse: null,
+      resultStatus: null,
+      resultError: null,
+      usage: null,
+      numTurns: null,
+      deniedActions: [],
+      lastStderrLine: null,
+    };
   }
 
   public get activityNextSeq(): number {
     return this.nextActivitySeq;
+  }
+
+  public get liveStepCount(): number {
+    return this.currentTurnStepKeys.size;
+  }
+
+  private setPhase(nextPhase: StreamPhase, ts: string): boolean {
+    if (this.state.phase === nextPhase) {
+      return false;
+    }
+    this.state.phase = nextPhase;
+    this.state.phaseStartedAt = ts;
+    return true;
+  }
+
+  private trackCurrentTurnStep(evt: ActivityEvent): void {
+    if ((evt.turn ?? 1) !== this.turn) {
+      return;
+    }
+    const canDedupe =
+      evt.step_index !== undefined &&
+      (evt.kind === 'tool' || evt.kind === 'subagent' || evt.kind === 'response');
+    const key = canDedupe ? `${evt.kind}:${evt.step_index}` : `seq:${evt.seq}`;
+    this.currentTurnStepKeys.add(key);
   }
 
   /**
@@ -216,6 +258,7 @@ export class AgyStreamParser {
   }
 
   private appendActivity(evt: ActivityEvent): void {
+    this.trackCurrentTurnStep(evt);
     if (this.activityLog.length >= MAX_ACTIVITY_EVENTS) {
       this.activityLog.shift();
     }
@@ -308,6 +351,9 @@ export class AgyStreamParser {
     const action = truncateAction(`Initialized (${modelPart} · ${permPart})`);
     this.state.currentAction = action;
     update.currentAction = action;
+    if (this.setPhase('thinking', ts)) {
+      update.phaseChanged = true;
+    }
 
     // Compact raw log for init (omit massive tools[] array so raw logs remain readable).
     update.rawLogText = JSON.stringify({
@@ -362,6 +408,9 @@ export class AgyStreamParser {
 
     if (stepType === 'user_input') {
       action = 'Prompt received; waiting for model…';
+      if (this.setPhase('thinking', ts)) {
+        update.phaseChanged = true;
+      }
       update.activityEvent = this.pushExternalActivity(
         'system',
         'done',
@@ -379,6 +428,8 @@ export class AgyStreamParser {
         (typeof toolInfo?.name === 'string' && toolInfo.name) ||
         'tool';
       const hint = extractToolTargetHint(toolInfo?.parameters);
+      const toolKey = `tool:${stepIndex ?? 'anon'}`;
+      const toolBrief = truncateAction(hint ? `${toolName}: ${hint}` : toolName, 90);
 
       let actState: ActivityState = 'active';
       let actDetail = hint || undefined;
@@ -393,12 +444,27 @@ export class AgyStreamParser {
           typeof errObj?.message === 'string' ? firstNonEmptyLine(errObj.message) : 'tool error';
         action = `Tool error (${toolName}): ${errMsg}`;
         actDetail = truncateAction(errMsg, 160);
+        this.activeToolSteps.delete(toolKey);
+        this.state.lastToolSummary = truncateAction(`${toolName} (error)`, 90);
+        if (this.activeToolSteps.size === 0 && this.setPhase('thinking', ts)) {
+          update.phaseChanged = true;
+        }
       } else if (state === 'DONE') {
         actState = 'done';
         action = hint ? `Finished ${toolName}: ${hint}` : `Finished ${toolName}`;
+        this.activeToolSteps.delete(toolKey);
+        this.state.lastToolSummary = toolBrief;
+        if (this.activeToolSteps.size === 0 && this.setPhase('thinking', ts)) {
+          update.phaseChanged = true;
+        }
       } else {
         actState = 'active';
         action = hint ? `Running ${toolName}: ${hint}` : `Running ${toolName}`;
+        this.activeToolSteps.add(toolKey);
+        this.state.lastToolSummary = toolBrief;
+        if (this.setPhase('tool', ts)) {
+          update.phaseChanged = true;
+        }
       }
 
       const evt: ActivityEvent = {
@@ -431,13 +497,36 @@ export class AgyStreamParser {
           'subagent',
         80,
       );
-      action = state === 'DONE' ? `Subagent done: ${label}` : `Running subagent: ${label}`;
+      const subKey = `subagent:${stepIndex ?? 'anon'}`;
+      const subBrief = truncateAction(`subagent: ${label}`, 90);
+      const actState: ActivityState =
+        state === 'ERROR' ? 'error' : state === 'DONE' ? 'done' : 'active';
+      action =
+        state === 'ERROR'
+          ? `Subagent error: ${label}`
+          : state === 'DONE'
+            ? `Subagent done: ${label}`
+            : `Running subagent: ${label}`;
+      if (state === 'DONE' || state === 'ERROR') {
+        this.activeToolSteps.delete(subKey);
+        this.state.lastToolSummary =
+          state === 'ERROR' ? truncateAction(`subagent: ${label} (error)`, 90) : subBrief;
+        if (this.activeToolSteps.size === 0 && this.setPhase('thinking', ts)) {
+          update.phaseChanged = true;
+        }
+      } else {
+        this.activeToolSteps.add(subKey);
+        this.state.lastToolSummary = subBrief;
+        if (this.setPhase('tool', ts)) {
+          update.phaseChanged = true;
+        }
+      }
 
       const evt: ActivityEvent = {
         seq: this.nextActivitySeq++,
         ts,
         kind: 'subagent',
-        state: state === 'DONE' ? 'done' : 'active',
+        state: actState,
         label,
         turn: this.turn,
         step_index: stepIndex,
@@ -478,6 +567,9 @@ export class AgyStreamParser {
         action = snippet ? `Responding: ${snippet}` : 'Generating response…';
 
         if (state !== 'DONE') {
+          if (this.setPhase('responding', ts)) {
+            update.phaseChanged = true;
+          }
           // Suppress noisy per-token text_delta lines from Raw Logs so Final Response isn't duplicated.
           update.rawLogText = null;
           if (hadNotStartedThisStep) {
@@ -494,6 +586,10 @@ export class AgyStreamParser {
             update.activityEvent = evt;
           }
         } else {
+          const nextPhase: StreamPhase = this.activeToolSteps.size > 0 ? 'tool' : 'thinking';
+          if (this.setPhase(nextPhase, ts)) {
+            update.phaseChanged = true;
+          }
           update.rawLogText = JSON.stringify({
             event: 'step_update',
             step_index: stepIndex,
@@ -517,6 +613,10 @@ export class AgyStreamParser {
           update.activityEvent = evt;
         }
       } else if (state === 'DONE') {
+        const nextPhase: StreamPhase = this.activeToolSteps.size > 0 ? 'tool' : 'thinking';
+        if (this.setPhase(nextPhase, ts)) {
+          update.phaseChanged = true;
+        }
         action = this.state.streamedResponse.trim()
           ? 'Drafted response segment'
           : 'Evaluating next action…';
@@ -543,6 +643,9 @@ export class AgyStreamParser {
           update.activityEvent = evt;
         }
       } else {
+        if (this.activeToolSteps.size === 0 && this.setPhase('thinking', ts)) {
+          update.phaseChanged = true;
+        }
         action = 'Thinking / generating response…';
         update.rawLogText = null;
       }
@@ -578,6 +681,10 @@ export class AgyStreamParser {
 
     const status = typeof res.status === 'string' ? res.status : 'UNKNOWN';
     this.state.resultStatus = status;
+    this.activeToolSteps.clear();
+    if (this.setPhase(status === 'SUCCESS' ? 'completed' : 'failed', ts)) {
+      update.phaseChanged = true;
+    }
 
     if (typeof res.response === 'string') {
       const capped =

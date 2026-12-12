@@ -42,6 +42,7 @@ import type {
   TokenUsage,
   TurnRecord,
   WorkerDetail,
+  WorkerPhase,
   WorkerStatus,
   WorkerSummary,
 } from './types.js';
@@ -55,6 +56,7 @@ export const DEFAULT_MAX_CONCURRENT_WORKERS = 6;
 export const MAX_MEMORY_WORKERS = MAX_PERSISTED_WORKERS;
 export const DEFAULT_TURN_TIMEOUT_SECONDS = 900;
 export const MAX_TURN_TIMEOUT_SECONDS = 3600;
+export const PHASE_PERSIST_THROTTLE_MS = 2500;
 
 interface ManagedWorker {
   workerId: string;
@@ -79,12 +81,15 @@ interface ManagedWorker {
   signal: string | null;
   turnCount: number;
   stepCount: number | null;
+  persistedLiveStepCount: number;
+  lastPhasePersistMs: number;
   currentPrompt: string;
   turns: TurnRecord[];
   reportPath: string | null;
   commandPreview: string;
   error: string | null;
   stopRequested: boolean;
+  stoppingAtIso: string | null;
   timedOut: boolean;
   timeoutTimer: NodeJS.Timeout | null;
   lockedConversationId: string | null;
@@ -498,9 +503,25 @@ export class WorkerManager {
         1,
         rec.turn_count || (Array.isArray(rec.turns) ? rec.turns.length : 0) || 1,
       );
-      const parser = new AgyStreamParser(1, restoredTurnCount);
+      const parser = new AgyStreamParser(
+        1,
+        restoredTurnCount,
+        rec.phase_started_at || rec.started_at,
+      );
       if (Array.isArray(rec.recent_activity) && rec.recent_activity.length > 0) {
         parser.seedHistoricalActivity(rec.recent_activity);
+      }
+      if (rec.phase && rec.phase !== 'stopping' && rec.phase !== 'stopped') {
+        parser.state.phase = rec.phase;
+      } else if (rec.status === 'completed') {
+        parser.state.phase = 'completed';
+      } else if (rec.status === 'failed') {
+        parser.state.phase = 'failed';
+      } else if (ownedByLiveSibling) {
+        parser.state.phase = 'thinking';
+      }
+      if (rec.last_tool_summary !== undefined) {
+        parser.state.lastToolSummary = rec.last_tool_summary;
       }
       parser.state.conversationId = rec.conversation_id ?? null;
       parser.state.effectiveModel = rec.model ?? null;
@@ -574,12 +595,18 @@ export class WorkerManager {
         signal: markInterrupted ? 'SIGTERM' : rec.signal ?? null,
         turnCount: restoredTurnCount,
         stepCount: rec.step_count ?? null,
+        persistedLiveStepCount:
+          typeof rec.live_step_count === 'number' && Number.isFinite(rec.live_step_count)
+            ? Math.max(0, Math.floor(rec.live_step_count))
+            : 0,
+        lastPhasePersistMs: 0,
         currentPrompt: latestPrompt,
         turns: restoredTurns,
         reportPath: rec.report_path ?? null,
         commandPreview: rec.command_preview || '',
         error: markInterrupted ? 'MCP server restarted while worker was running' : rec.error ?? null,
         stopRequested: markInterrupted,
+        stoppingAtIso: null,
         timedOut: false,
         timeoutTimer: null,
         lockedConversationId: null,
@@ -661,6 +688,12 @@ export class WorkerManager {
         worker.reportPath = disk.report_path ?? worker.reportPath;
         worker.turnCount = Math.max(1, disk.turn_count || worker.turnCount);
         worker.stepCount = disk.step_count ?? worker.stepCount;
+        if (typeof disk.live_step_count === 'number' && Number.isFinite(disk.live_step_count)) {
+          worker.persistedLiveStepCount = Math.max(
+            worker.persistedLiveStepCount,
+            Math.floor(disk.live_step_count),
+          );
+        }
         if (Array.isArray(disk.turns) && disk.turns.length > 0) {
           worker.turns = disk.turns.map((t) => ({ ...t }));
         }
@@ -687,6 +720,9 @@ export class WorkerManager {
         worker.parser.state.finalResponse = disk.final_response ?? '';
         worker.parser.state.usage = disk.usage ? { ...disk.usage } : null;
         worker.parser.state.currentAction = disk.current_action || 'Completed';
+        if (disk.last_tool_summary !== undefined) {
+          worker.parser.state.lastToolSummary = disk.last_tool_summary;
+        }
         worker.parser.state.resultStatus =
           disk.status === 'completed' ? 'SUCCESS' : disk.status === 'failed' ? 'ERROR' : null;
         worker.parser.state.resultError = disk.error ?? null;
@@ -732,6 +768,20 @@ export class WorkerManager {
         continue;
       }
 
+      if (typeof disk.turn_count === 'number' && disk.turn_count > worker.turnCount) {
+        worker.turnCount = disk.turn_count;
+        worker.persistedLiveStepCount = 0;
+        changed = true;
+      }
+      if (
+        typeof disk.live_step_count === 'number' &&
+        Number.isFinite(disk.live_step_count) &&
+        Math.floor(disk.live_step_count) > worker.persistedLiveStepCount
+      ) {
+        worker.persistedLiveStepCount = Math.floor(disk.live_step_count);
+        changed = true;
+      }
+
       if (Array.isArray(disk.recent_activity) && disk.recent_activity.length > 0) {
         const diskMaxActSeq = disk.recent_activity.reduce(
           (max, evt) => (typeof evt?.seq === 'number' && evt.seq > max ? evt.seq : max),
@@ -763,6 +813,25 @@ export class WorkerManager {
       if (disk.current_action && disk.current_action !== worker.parser.state.currentAction) {
         worker.parser.state.currentAction = disk.current_action;
         worker.updatedAtIso = disk.updated_at || worker.updatedAtIso;
+        changed = true;
+      }
+      if (
+        disk.phase &&
+        disk.phase !== 'stopping' &&
+        disk.phase !== 'stopped' &&
+        disk.phase !== worker.parser.state.phase
+      ) {
+        worker.parser.state.phase = disk.phase;
+        if (disk.phase_started_at) {
+          worker.parser.state.phaseStartedAt = disk.phase_started_at;
+        }
+        changed = true;
+      }
+      if (
+        disk.last_tool_summary !== undefined &&
+        disk.last_tool_summary !== worker.parser.state.lastToolSummary
+      ) {
+        worker.parser.state.lastToolSummary = disk.last_tool_summary;
         changed = true;
       }
     }
@@ -938,7 +1007,7 @@ export class WorkerManager {
         throw new Error('Subagent Hub is shutting down.');
       }
 
-      const parser = new AgyStreamParser(1, 1);
+      const parser = new AgyStreamParser(1, 1, startedAtIso);
       if (conversationId) {
         parser.state.conversationId = conversationId;
         parser.state.currentAction = `Resuming conversation ${conversationId.slice(0, 12)}…`;
@@ -985,12 +1054,15 @@ export class WorkerManager {
         signal: null,
         turnCount: 1,
         stepCount: null,
+        persistedLiveStepCount: 0,
+        lastPhasePersistMs: 0,
         currentPrompt: redactSecrets(prompt),
         turns: [initialTurn],
         reportPath: null,
         commandPreview: handle.commandPreview,
         error: null,
         stopRequested: false,
+        stoppingAtIso: null,
         timedOut: false,
         timeoutTimer: null,
         lockedConversationId: conversationId ?? null,
@@ -1197,7 +1269,7 @@ export class WorkerManager {
       });
 
       const prevActivity = existing.parser.getActivity();
-      const nextParser = new AgyStreamParser(existing.parser.activityNextSeq, nextTurn);
+      const nextParser = new AgyStreamParser(existing.parser.activityNextSeq, nextTurn, nowIso);
       // Preserve historical activity events with their original seq/turn/step_index/duration_seconds!
       nextParser.seedHistoricalActivity(prevActivity);
       nextParser.state.conversationId = targetConversationId;
@@ -1249,11 +1321,14 @@ export class WorkerManager {
       existing.signal = null;
       existing.turnCount = nextTurn;
       existing.stepCount = null;
+      existing.persistedLiveStepCount = 0;
+      existing.lastPhasePersistMs = 0;
       existing.currentPrompt = redactSecrets(prompt);
       existing.turns.push(newTurnRecord);
       existing.commandPreview = handle.commandPreview;
       existing.error = null;
       existing.stopRequested = false;
+      existing.stoppingAtIso = null;
       existing.timedOut = false;
       existing.lockedConversationId = targetConversationId;
       existing.handle = handle;
@@ -1671,6 +1746,7 @@ export class WorkerManager {
     }
 
     worker.stopRequested = true;
+    worker.stoppingAtIso = new Date().toISOString();
     worker.parser.state.currentAction = 'Stopping process tree…';
     worker.logs.push('system', 'Stop requested; terminating worker process tree.');
     worker.parser.pushExternalActivity('system', 'active', 'Stopping process tree…');
@@ -1851,10 +1927,19 @@ export class WorkerManager {
           worker.lockedConversationId = update.conversationId;
           this.activeConversations.add(update.conversationId);
         }
+        worker.lastPhasePersistMs = Date.now();
         this.schedulePersist();
+      } else if (update.phaseChanged) {
+        const now = Date.now();
+        worker.updatedAtIso = new Date(now).toISOString();
+        if (now - worker.lastPhasePersistMs >= PHASE_PERSIST_THROTTLE_MS) {
+          worker.lastPhasePersistMs = now;
+          this.schedulePersist();
+        }
       }
       if (
         update.currentAction ||
+        update.phaseChanged ||
         update.conversationId ||
         update.hasResult ||
         update.activityEvent
@@ -2076,6 +2161,7 @@ export class WorkerManager {
     worker.exitCode = outcome.exitCode;
     worker.signal = outcome.signal;
     worker.error = outcome.error;
+    worker.stoppingAtIso = null;
     worker.parser.state.currentAction = outcome.action;
     worker.handle = null;
 
@@ -2179,6 +2265,9 @@ export class WorkerManager {
       permission_mode: summary.permission_mode,
       cwd: summary.cwd,
       status: summary.status,
+      phase: summary.phase,
+      phase_started_at: summary.phase_started_at,
+      last_tool_summary: summary.last_tool_summary,
       pid: worker.pid,
       owner_pid: worker.ownerPid,
       started_at: summary.started_at,
@@ -2191,6 +2280,7 @@ export class WorkerManager {
       conversation_id: summary.conversation_id,
       turn_count: summary.turn_count,
       step_count: summary.step_count,
+      live_step_count: summary.live_step_count,
       prompt_preview: summary.prompt_preview,
       report_path: summary.report_path,
       command_preview: summary.command_preview,
@@ -2223,6 +2313,18 @@ export class WorkerManager {
     return raw ? redactSecrets(raw) : '';
   }
 
+  private resolveWorkerPhase(worker: ManagedWorker): WorkerPhase {
+    if (worker.status === 'completed') return 'completed';
+    if (worker.status === 'failed') return 'failed';
+    if (worker.status === 'stopped') return 'stopped';
+    if (worker.stopRequested) return 'stopping';
+    const raw = worker.parser.state.phase;
+    if (raw === 'starting' || raw === 'thinking' || raw === 'tool' || raw === 'responding') {
+      return raw;
+    }
+    return 'thinking';
+  }
+
   private toSummary(worker: ManagedWorker): WorkerSummary {
     const elapsedMs =
       worker.status === 'running'
@@ -2230,6 +2332,19 @@ export class WorkerManager {
         : worker.persistedElapsedMs ??
           Math.max(0, (worker.finishedAtMs ?? Date.now()) - worker.startedAtMs);
     const state = worker.parser.state;
+    const phase = this.resolveWorkerPhase(worker);
+    const phaseStartedAt =
+      phase === 'stopping'
+        ? worker.stoppingAtIso ?? worker.updatedAtIso
+        : worker.status === 'running'
+          ? state.phaseStartedAt || worker.startedAtIso
+          : worker.finishedAtIso ?? worker.updatedAtIso;
+    const liveStepCount = Math.max(
+      worker.parser.liveStepCount,
+      worker.persistedLiveStepCount,
+      worker.stepCount ?? 0,
+    );
+    const responseChars = (state.finalResponse ?? state.streamedResponse ?? '').length;
 
     const tailSummary = worker.logs
       .getTail(3)
@@ -2255,6 +2370,11 @@ export class WorkerManager {
       permission_mode: worker.permissionMode,
       cwd: worker.cwd,
       status: worker.status,
+      phase,
+      phase_started_at: phaseStartedAt,
+      live_step_count: liveStepCount,
+      response_chars: responseChars,
+      last_tool_summary: state.lastToolSummary,
       started_at: worker.startedAtIso,
       finished_at: worker.finishedAtIso,
       elapsed_ms: elapsedMs,
